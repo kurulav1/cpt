@@ -1,0 +1,82 @@
+# Build outputs
+/build/
+/out/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Testing/
+
+# Visual Studio / MSBuild
+/.vs/
+*.sln
+*.slnx
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.user
+*.filters
+x64/
+Debug/
+Release/
+
+# Native build products
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.recipe
+*.cache
+*.deps
+
+# CUDA intermediates
+*.ptx
+*.cubin
+*.fatbin
+*.cudafe*
+tmpxft_*
+*.cu.cache
+*.cu*.deps
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local datasets and generated corpora.
+# Keep the tiny deterministic fixture, but do not release prepared corpora.
+data/*
+!data/
+!data/tiny_alice.txt
+tmp_shard_debug/
+tmp*/
+*.tmp
+
+# Checkpoints and experiment output
+checkpoints/
+runs/
+wandb/
+*.ckpt
+*.safetensors
+*.pt
+*.pth
+
+# Logs
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
