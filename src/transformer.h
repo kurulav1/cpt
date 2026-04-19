@@ -11,6 +11,10 @@
 
 class IModelRuntime;
 
+namespace cpt::linalg {
+class LinalgRuntime;
+}
+
 enum class LearningRateSchedule {
     Constant,
     WarmupCosine,
@@ -69,6 +73,13 @@ struct TransformerConfig {
     PrecisionPolicy precision_policy = PrecisionPolicy::Fp32Pedantic;
     int tensor_parallel_size = 1;
     std::vector<int> device_ids;
+    int linalg_host_workers = 0;
+    size_t linalg_workspace_bytes = 0;
+    int data_parallel_size = 1;
+    int data_parallel_rank = 0;
+    std::string collective_backend = "filesystem";
+    std::string distributed_sync_dir;
+    int distributed_timeout_ms = 300000;
     LearningRateSchedule lr_schedule = LearningRateSchedule::Constant;
     int warmup_steps = 0;
     int lr_decay_steps = 0;
@@ -77,13 +88,14 @@ struct TransformerConfig {
 
 class Transformer {
 public:
-    explicit Transformer(const TransformerConfig& config);
+    explicit Transformer(const TransformerConfig& config, cpt::linalg::LinalgRuntime* linalg_runtime = nullptr);
     ~Transformer();
 
     void init_parameters();
     void load_checkpoint(const std::string& path);
     void save_checkpoint(const std::string& path) const;
     float eval_loss(const std::vector<int>& input_ids, const std::vector<int>& target_ids);
+    void next_token_logits(const std::vector<int>& input_ids, int position, std::vector<float>& logits);
     float train_step(const std::vector<int>& input_ids, const std::vector<int>& target_ids);
     float current_learning_rate() const;
     bool just_applied_update() const;

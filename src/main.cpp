@@ -2,12 +2,18 @@
 #include "dataset_metadata.h"
 #include "linalg/linalg.h"
 #include "model_config.h"
+#include "model_runtime.h"
 #include "transformer.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -24,6 +30,7 @@ void print_usage() {
         << "  --split <train|val>                 Dataset split to sample from (default: train)\n"
         << "  --train-fraction <value>            Fraction reserved for train split (default: 0.95)\n"
         << "  --prefetch-batches <count>          Background data batches to prefetch (default: 0)\n"
+        << "  --data-seed <count>                 Batch sampling seed (default: 1234 + data-parallel rank)\n"
         << "  --vocab-size <count>                Override derived or metadata vocabulary size\n\n"
         << "Model size options:\n"
         << "  --seq-len <count>                   Sequence length (default: 64)\n"
@@ -49,13 +56,20 @@ void print_usage() {
         << "  --cuda-attn-output                  Use CUDA/cuBLAS for transformer attention output projections\n"
         << "  --cuda-qkv                          Use CUDA/cuBLAS for transformer Q/K/V projections\n"
         << "  --cuda-attention-core               Use CUDA for causal attention scores/softmax/value path\n"
-        << "  --cuda-layernorm                    Reserved for CUDA LayerNorm path\n"
-        << "  --cuda-embeddings                   Reserved for CUDA embedding path\n"
-        << "  --cuda-optimizer                    Reserved for CUDA AdamW path\n"
+        << "  --cuda-layernorm                    Use CUDA LayerNorm forward/backward\n"
+        << "  --cuda-embeddings                   Use CUDA token/position embedding forward/backward\n"
+        << "  --cuda-optimizer                    Use CUDA AdamW parameter updates\n"
         << "  --precision <fp32_pedantic|tf32|bf16|fp16>\n"
         << "                                      Linalg math policy (default: fp32_pedantic)\n"
         << "  --tensor-parallel-size <count>      Local tensor parallel size (default: 1)\n"
         << "  --device-ids <ids>                  Comma-separated CUDA device ids\n"
+        << "  --linalg-host-workers <count>       Host workers reserved by linalg planner (default: auto)\n"
+        << "  --linalg-workspace-bytes <count>    Device workspace bytes to reserve per CUDA worker\n"
+        << "  --data-parallel-size <count>        Distributed data-parallel ranks (default: 1)\n"
+        << "  --data-parallel-rank <count>        This process rank for data-parallel sync (default: 0)\n"
+        << "  --collective-backend <filesystem>  Backend for data-parallel collectives (default: filesystem)\n"
+        << "  --dist-sync-dir <path>              Shared directory for gradient synchronization\n"
+        << "  --dist-timeout-ms <count>           Gradient sync timeout in milliseconds (default: 300000)\n"
         << "  --steps <count>                     Number of optimizer steps (default: 100)\n\n"
         << "Checkpoint options:\n"
         << "  --checkpoint-in <path>              Resume trainer state from checkpoint\n"
@@ -65,6 +79,14 @@ void print_usage() {
         << "Validation options:\n"
         << "  --validate-every <count>            Run validation every N training steps\n"
         << "  --val-steps <count>                 Number of validation batches to average (default: 4)\n\n"
+        << "Generation options:\n"
+        << "  --generate                          Sample from the final or loaded model\n"
+        << "  --prompt <text>                     Byte prompt for bytes-format generation\n"
+        << "  --prompt-ids <ids>                  Comma or whitespace separated token-id prompt\n"
+        << "  --max-new-tokens <count>            Tokens to sample (default: 64)\n"
+        << "  --temperature <value>               Sampling temperature; 0 means greedy (default: 1.0)\n"
+        << "  --top-k <count>                     Limit sampling to top K logits; 0 disables (default: 0)\n"
+        << "  --sample-seed <count>               Sampling RNG seed (default: 1234)\n\n"
         << "Architecture options:\n"
         << "  --arch <gpt|gpt2|llama|bert|t5|mamba>\n"
         << "                                      Apply a named architecture preset\n"
@@ -135,6 +157,20 @@ std::string precision_policy_name(PrecisionPolicy policy) {
     return "unknown";
 }
 
+cpt::linalg::MathPolicy to_linalg_math_policy(PrecisionPolicy policy) {
+    switch (policy) {
+    case PrecisionPolicy::Fp32Pedantic:
+        return cpt::linalg::MathPolicy::Fp32Pedantic;
+    case PrecisionPolicy::Tf32:
+        return cpt::linalg::MathPolicy::Tf32;
+    case PrecisionPolicy::Bf16:
+        return cpt::linalg::MathPolicy::Bf16;
+    case PrecisionPolicy::Fp16:
+        return cpt::linalg::MathPolicy::Fp16;
+    }
+    return cpt::linalg::MathPolicy::Fp32Pedantic;
+}
+
 std::vector<int> parse_device_ids(const std::string& value) {
     std::vector<int> ids;
     std::stringstream stream(value);
@@ -149,6 +185,153 @@ std::vector<int> parse_device_ids(const std::string& value) {
         throw std::invalid_argument("device-ids must contain at least one id.");
     }
     return ids;
+}
+
+std::vector<int> parse_prompt_ids(const std::string& value) {
+    std::string normalized = value;
+    std::replace(normalized.begin(), normalized.end(), ',', ' ');
+
+    std::vector<int> ids;
+    std::stringstream stream(normalized);
+    std::string part;
+    while (stream >> part) {
+        ids.push_back(std::stoi(part));
+    }
+    return ids;
+}
+
+std::vector<int> bytes_from_prompt(const std::string& prompt) {
+    std::vector<int> ids;
+    ids.reserve(prompt.size());
+    for (unsigned char ch : prompt) {
+        ids.push_back(static_cast<int>(ch));
+    }
+    return ids;
+}
+
+std::vector<int> build_generation_batch(
+    const std::vector<int>& tokens,
+    const TransformerConfig& config,
+    int& position) {
+    if (tokens.empty()) {
+        throw std::invalid_argument("Generation requires a non-empty prompt.");
+    }
+
+    const int context_len = std::min<int>(config.seq_len, static_cast<int>(tokens.size()));
+    const int start = static_cast<int>(tokens.size()) - context_len;
+    position = context_len - 1;
+
+    std::vector<int> input_ids(static_cast<size_t>(config.batch_size) * config.seq_len, 0);
+    for (int batch = 0; batch < config.batch_size; ++batch) {
+        const size_t batch_offset = static_cast<size_t>(batch) * config.seq_len;
+        for (int pos = 0; pos < context_len; ++pos) {
+            input_ids[batch_offset + pos] = tokens[static_cast<size_t>(start + pos)];
+        }
+    }
+    return input_ids;
+}
+
+int sample_next_token(
+    const std::vector<float>& logits,
+    float temperature,
+    int top_k,
+    std::mt19937& rng) {
+    if (logits.empty()) {
+        throw std::runtime_error("Cannot sample from an empty logits vector.");
+    }
+    if (temperature == 0.0f) {
+        return static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+
+    const int vocab_size = static_cast<int>(logits.size());
+    std::vector<int> indices(static_cast<size_t>(vocab_size));
+    for (int idx = 0; idx < vocab_size; ++idx) {
+        indices[static_cast<size_t>(idx)] = idx;
+    }
+
+    if (top_k > 0 && top_k < vocab_size) {
+        std::partial_sort(
+            indices.begin(),
+            indices.begin() + top_k,
+            indices.end(),
+            [&](int lhs, int rhs) {
+                return logits[static_cast<size_t>(lhs)] > logits[static_cast<size_t>(rhs)];
+            });
+        indices.resize(static_cast<size_t>(top_k));
+    }
+
+    float max_logit = -std::numeric_limits<float>::infinity();
+    for (int index : indices) {
+        max_logit = std::max(max_logit, logits[static_cast<size_t>(index)]);
+    }
+
+    std::vector<double> weights;
+    weights.reserve(indices.size());
+    for (int index : indices) {
+        const float shifted = (logits[static_cast<size_t>(index)] - max_logit) / temperature;
+        const double weight = std::exp(static_cast<double>(shifted));
+        if (!std::isfinite(weight)) {
+            throw std::runtime_error("Non-finite sampling weight encountered.");
+        }
+        weights.push_back(weight);
+    }
+
+    std::discrete_distribution<int> distribution(weights.begin(), weights.end());
+    return indices[static_cast<size_t>(distribution(rng))];
+}
+
+void validate_prompt_tokens(const std::vector<int>& tokens, int vocab_size) {
+    for (int token : tokens) {
+        if (token < 0 || token >= vocab_size) {
+            throw std::invalid_argument("Prompt token id is outside the configured vocabulary.");
+        }
+    }
+}
+
+std::vector<int> generate_tokens(
+    Transformer& model,
+    const TransformerConfig& config,
+    std::vector<int> tokens,
+    int max_new_tokens,
+    float temperature,
+    int top_k,
+    std::uint32_t sample_seed) {
+    validate_prompt_tokens(tokens, config.vocab_size);
+    std::mt19937 rng(sample_seed);
+    std::vector<float> logits;
+
+    for (int step = 0; step < max_new_tokens; ++step) {
+        int position = 0;
+        std::vector<int> input_ids = build_generation_batch(tokens, config, position);
+        model.next_token_logits(input_ids, position, logits);
+        const int next_token = sample_next_token(logits, temperature, top_k, rng);
+        if (next_token < 0 || next_token >= config.vocab_size) {
+            throw std::runtime_error("Sampled token id is outside the configured vocabulary.");
+        }
+        tokens.push_back(next_token);
+    }
+
+    return tokens;
+}
+
+void print_generated_tokens(const std::vector<int>& tokens, DatasetFormat format) {
+    if (format == DatasetFormat::Bytes) {
+        std::cout << "Generated text:\n";
+        for (int token : tokens) {
+            std::cout << static_cast<char>(static_cast<unsigned char>(token));
+        }
+        std::cout << "\n";
+        return;
+    }
+
+    std::cout << "Generated token ids:\n";
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i != 0) {
+            std::cout << ' ';
+        }
+        std::cout << tokens[i];
+    }
+    std::cout << "\n";
 }
 
 } // namespace
@@ -171,11 +354,20 @@ int main(int argc, char** argv) {
         int checkpoint_every = 0;
         int validate_every = 0;
         int val_steps = 4;
+        int max_new_tokens = 64;
+        int top_k = 0;
+        float temperature = 1.0f;
+        std::uint32_t sample_seed = 1234;
         std::string checkpoint_in;
         std::string checkpoint_out;
         std::string best_checkpoint_out;
+        std::string prompt;
+        std::string prompt_ids_raw;
+        bool generate = false;
         bool format_overridden = false;
         bool arch_overridden = false;
+        bool steps_overridden = false;
+        bool data_seed_overridden = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -205,6 +397,7 @@ int main(int argc, char** argv) {
             }
             if (arg == "--steps") {
                 steps = std::stoi(require_value(arg));
+                steps_overridden = true;
                 continue;
             }
             if (arg == "--seq-len") {
@@ -319,8 +512,41 @@ int main(int argc, char** argv) {
                 model_config.device_ids = parse_device_ids(require_value(arg));
                 continue;
             }
+            if (arg == "--linalg-host-workers") {
+                model_config.linalg_host_workers = std::stoi(require_value(arg));
+                continue;
+            }
+            if (arg == "--linalg-workspace-bytes") {
+                model_config.linalg_workspace_bytes = static_cast<size_t>(std::stoull(require_value(arg)));
+                continue;
+            }
+            if (arg == "--data-parallel-size") {
+                model_config.data_parallel_size = std::stoi(require_value(arg));
+                continue;
+            }
+            if (arg == "--data-parallel-rank") {
+                model_config.data_parallel_rank = std::stoi(require_value(arg));
+                continue;
+            }
+            if (arg == "--collective-backend") {
+                model_config.collective_backend = require_value(arg);
+                continue;
+            }
+            if (arg == "--dist-sync-dir") {
+                model_config.distributed_sync_dir = require_value(arg);
+                continue;
+            }
+            if (arg == "--dist-timeout-ms") {
+                model_config.distributed_timeout_ms = std::stoi(require_value(arg));
+                continue;
+            }
             if (arg == "--train-fraction") {
                 data_config.train_fraction = std::stof(require_value(arg));
+                continue;
+            }
+            if (arg == "--data-seed") {
+                data_config.seed = static_cast<std::uint32_t>(std::stoul(require_value(arg)));
+                data_seed_overridden = true;
                 continue;
             }
             if (arg == "--prefetch-batches") {
@@ -400,6 +626,34 @@ int main(int argc, char** argv) {
                 val_steps = std::stoi(require_value(arg));
                 continue;
             }
+            if (arg == "--generate") {
+                generate = true;
+                continue;
+            }
+            if (arg == "--prompt") {
+                prompt = require_value(arg);
+                continue;
+            }
+            if (arg == "--prompt-ids") {
+                prompt_ids_raw = require_value(arg);
+                continue;
+            }
+            if (arg == "--max-new-tokens") {
+                max_new_tokens = std::stoi(require_value(arg));
+                continue;
+            }
+            if (arg == "--temperature") {
+                temperature = std::stof(require_value(arg));
+                continue;
+            }
+            if (arg == "--top-k") {
+                top_k = std::stoi(require_value(arg));
+                continue;
+            }
+            if (arg == "--sample-seed") {
+                sample_seed = static_cast<std::uint32_t>(std::stoul(require_value(arg)));
+                continue;
+            }
 
             if (!arg.empty() && arg[0] != '-' && data_config.dataset_path.empty()) {
                 data_config.dataset_path = arg;
@@ -409,12 +663,39 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("Unknown argument: " + arg);
         }
 
-        if (data_config.dataset_path.empty()) {
+        if (generate && !steps_overridden) {
+            steps = 0;
+        }
+        if (generate && data_config.dataset_path.empty() && !checkpoint_in.empty()) {
+            const TransformerConfig runtime_overrides = model_config;
+            model_config = load_transformer_config_from_checkpoint(checkpoint_in);
+            model_config.architecture = runtime_overrides.architecture;
+            model_config.cuda_output_head = runtime_overrides.cuda_output_head;
+            model_config.cuda_ffn = runtime_overrides.cuda_ffn;
+            model_config.cuda_attention_output = runtime_overrides.cuda_attention_output;
+            model_config.cuda_qkv = runtime_overrides.cuda_qkv;
+            model_config.cuda_attention_core = runtime_overrides.cuda_attention_core;
+            model_config.cuda_layernorm = runtime_overrides.cuda_layernorm;
+            model_config.cuda_embeddings = runtime_overrides.cuda_embeddings;
+            model_config.cuda_optimizer = runtime_overrides.cuda_optimizer;
+            model_config.precision_policy = runtime_overrides.precision_policy;
+            model_config.tensor_parallel_size = runtime_overrides.tensor_parallel_size;
+            model_config.device_ids = runtime_overrides.device_ids;
+            model_config.linalg_host_workers = runtime_overrides.linalg_host_workers;
+            model_config.linalg_workspace_bytes = runtime_overrides.linalg_workspace_bytes;
+            model_config.data_parallel_size = runtime_overrides.data_parallel_size;
+            model_config.data_parallel_rank = runtime_overrides.data_parallel_rank;
+            model_config.collective_backend = runtime_overrides.collective_backend;
+            model_config.distributed_sync_dir = runtime_overrides.distributed_sync_dir;
+            model_config.distributed_timeout_ms = runtime_overrides.distributed_timeout_ms;
+        }
+
+        if (data_config.dataset_path.empty() && !(generate && !checkpoint_in.empty())) {
             print_usage();
             return 1;
         }
-        if (steps <= 0) {
-            throw std::invalid_argument("steps must be positive.");
+        if (steps < 0 || (steps == 0 && !generate)) {
+            throw std::invalid_argument("steps must be positive unless --generate is used.");
         }
         if (checkpoint_every < 0) {
             throw std::invalid_argument("checkpoint_every cannot be negative.");
@@ -465,11 +746,24 @@ int main(int argc, char** argv) {
         if (!model_config.device_ids.empty() && static_cast<int>(model_config.device_ids.size()) < model_config.tensor_parallel_size) {
             throw std::invalid_argument("device_ids must include at least tensor_parallel_size entries.");
         }
+        if (model_config.linalg_host_workers < 0) {
+            throw std::invalid_argument("linalg_host_workers cannot be negative.");
+        }
+        if (model_config.data_parallel_size <= 0) {
+            throw std::invalid_argument("data_parallel_size must be positive.");
+        }
+        if (model_config.data_parallel_rank < 0 || model_config.data_parallel_rank >= model_config.data_parallel_size) {
+            throw std::invalid_argument("data_parallel_rank must be in [0, data_parallel_size).");
+        }
+        if (model_config.distributed_timeout_ms <= 0) {
+            throw std::invalid_argument("dist_timeout_ms must be positive.");
+        }
+        if (model_config.data_parallel_size > 1 && model_config.distributed_sync_dir.empty()) {
+            throw std::invalid_argument("data_parallel_size > 1 requires --dist-sync-dir.");
+        }
+        (void)cpt::linalg::parse_collective_backend(model_config.collective_backend);
         if (model_config.precision_policy != PrecisionPolicy::Fp32Pedantic) {
             throw std::invalid_argument("Only fp32_pedantic precision is implemented in the current trainer.");
-        }
-        if (model_config.cuda_layernorm || model_config.cuda_embeddings || model_config.cuda_optimizer) {
-            throw std::invalid_argument("--cuda-layernorm, --cuda-embeddings, and --cuda-optimizer are reserved interfaces and are not implemented yet.");
         }
         if (model_config.learning_rate <= 0.0f) {
             throw std::invalid_argument("learning_rate must be positive.");
@@ -493,6 +787,41 @@ int main(int argc, char** argv) {
         if (!best_checkpoint_out.empty() && validate_every <= 0) {
             throw std::invalid_argument("best_checkpoint_out requires validate_every > 0.");
         }
+        if (max_new_tokens < 0) {
+            throw std::invalid_argument("max_new_tokens cannot be negative.");
+        }
+        if (temperature < 0.0f) {
+            throw std::invalid_argument("temperature cannot be negative.");
+        }
+        if (top_k < 0) {
+            throw std::invalid_argument("top_k cannot be negative.");
+        }
+        if (!prompt.empty() && !prompt_ids_raw.empty()) {
+            throw std::invalid_argument("Use either --prompt or --prompt-ids, not both.");
+        }
+        if (!data_seed_overridden && model_config.data_parallel_size > 1) {
+            data_config.seed += static_cast<std::uint32_t>(model_config.data_parallel_rank);
+        }
+
+        cpt::linalg::DistributedContext distributed_context;
+        distributed_context.world_size = model_config.data_parallel_size;
+        distributed_context.rank = model_config.data_parallel_rank;
+        distributed_context.collective_backend = cpt::linalg::parse_collective_backend(model_config.collective_backend);
+        distributed_context.sync_dir = model_config.distributed_sync_dir;
+        distributed_context.timeout_ms = model_config.distributed_timeout_ms;
+
+        cpt::linalg::RuntimeOptions linalg_options;
+        linalg_options.tensor_parallel_size = model_config.tensor_parallel_size;
+        linalg_options.device_ids = model_config.device_ids;
+        linalg_options.host_worker_count = model_config.linalg_host_workers;
+        linalg_options.math_policy = to_linalg_math_policy(model_config.precision_policy);
+        linalg_options.distributed = distributed_context;
+        const cpt::linalg::ExecutionPlan linalg_plan = cpt::linalg::build_execution_plan(linalg_options);
+        std::unique_ptr<cpt::linalg::LinalgRuntime> linalg_runtime = cpt::linalg::create_runtime(linalg_plan);
+        if (model_config.linalg_workspace_bytes > 0) {
+            linalg_runtime->reserve_all_workspaces(model_config.linalg_workspace_bytes);
+        }
+
         if (!model_config.device_ids.empty()) {
             for (int id : model_config.device_ids) {
                 (void)cpt::linalg::make_device_context(id);
@@ -500,7 +829,10 @@ int main(int argc, char** argv) {
             cpt::linalg::set_device(model_config.device_ids.front());
         }
 
-        const DatasetMetadata metadata = load_dataset_metadata_for_path(data_config.dataset_path);
+        DatasetMetadata metadata;
+        if (!data_config.dataset_path.empty()) {
+            metadata = load_dataset_metadata_for_path(data_config.dataset_path);
+        }
         if (metadata.found) {
             if (!format_overridden) {
                 data_config.format = metadata.format;
@@ -517,6 +849,43 @@ int main(int argc, char** argv) {
         data_config.seq_len = model_config.seq_len;
         data_config.batch_size = model_config.batch_size;
 
+        std::unique_ptr<DataLoader> loader;
+        std::unique_ptr<DataLoader> val_loader;
+        if (!data_config.dataset_path.empty()) {
+            std::cout << "Loading dataset from " << data_config.dataset_path << "...\n";
+            if (metadata.found) {
+                std::cout << "Using dataset metadata from " << metadata.metadata_path
+                          << " (format=" << dataset_format_name(metadata.format);
+                if (!metadata.tokenizer.empty()) {
+                    std::cout << ", tokenizer=" << metadata.tokenizer;
+                }
+                if (metadata.vocab_size > 0) {
+                    std::cout << ", vocab=" << metadata.vocab_size;
+                }
+                std::cout << ")\n";
+            }
+
+            loader = std::make_unique<DataLoader>(data_config);
+            if (validate_every > 0) {
+                DataLoaderConfig val_config = data_config;
+                val_config.split = DatasetSplit::Validation;
+                val_loader = std::make_unique<DataLoader>(val_config);
+            }
+        }
+
+        if (vocab_override > 0) {
+            model_config.vocab_size = vocab_override;
+        } else if (model_config.vocab_size <= 0 && loader) {
+            model_config.vocab_size = loader->vocab_size();
+        }
+
+        if (model_config.vocab_size <= 0) {
+            throw std::invalid_argument("vocab_size must be provided by dataset metadata, --vocab-size, or a checkpoint.");
+        }
+        if (loader && model_config.vocab_size <= loader->max_token_id()) {
+            throw std::invalid_argument("Configured vocabulary size is smaller than the largest token id in the dataset.");
+        }
+
         std::string architecture_reason;
         if (!architecture_supported_by_current_transformer(model_config.architecture, architecture_reason)) {
             throw std::runtime_error(
@@ -525,41 +894,14 @@ int main(int argc, char** argv) {
             );
         }
 
-        std::cout << "Loading dataset from " << data_config.dataset_path << "...\n";
-        if (metadata.found) {
-            std::cout << "Using dataset metadata from " << metadata.metadata_path
-                      << " (format=" << dataset_format_name(metadata.format);
-            if (!metadata.tokenizer.empty()) {
-                std::cout << ", tokenizer=" << metadata.tokenizer;
-            }
-            if (metadata.vocab_size > 0) {
-                std::cout << ", vocab=" << metadata.vocab_size;
-            }
-            std::cout << ")\n";
+        if (loader) {
+            std::cout << "Dataset tokens: " << loader->token_count() << "\n";
         }
-
-        DataLoader loader(data_config);
-        std::unique_ptr<DataLoader> val_loader;
-        if (validate_every > 0) {
-            DataLoaderConfig val_config = data_config;
-            val_config.split = DatasetSplit::Validation;
-            val_loader = std::make_unique<DataLoader>(val_config);
-        }
-
-        if (vocab_override > 0) {
-            model_config.vocab_size = vocab_override;
-        } else if (model_config.vocab_size <= 0) {
-            model_config.vocab_size = loader.vocab_size();
-        }
-
-        if (model_config.vocab_size <= loader.max_token_id()) {
-            throw std::invalid_argument("Configured vocabulary size is smaller than the largest token id in the dataset.");
-        }
-
-        std::cout << "Dataset tokens: " << loader.token_count() << "\n";
         std::cout << "Dataset format: " << dataset_format_name(data_config.format) << "\n";
-        std::cout << "Dataset storage: " << loader.storage_backend_name() << "\n";
-        std::cout << "Dataset prefetch: " << data_config.prefetch_batches << " batches\n";
+        if (loader) {
+            std::cout << "Dataset storage: " << loader->storage_backend_name() << "\n";
+            std::cout << "Dataset prefetch: " << data_config.prefetch_batches << " batches\n";
+        }
         std::cout << "Vocabulary size: " << model_config.vocab_size << "\n";
         std::cout << "Sequence length: " << model_config.seq_len
                   << ", batch size: " << model_config.batch_size << "\n";
@@ -573,6 +915,7 @@ int main(int argc, char** argv) {
                   << " wd=" << model_config.weight_decay
                   << " clip=" << model_config.max_grad_norm
                   << " grad_accum=" << model_config.gradient_accumulation_steps << "\n";
+        std::cout << "Optimizer backend: " << (model_config.cuda_optimizer ? "CUDA" : "CPU") << "\n";
         if (model_config.cuda_output_head) {
             std::cout << "Output head backend: CUDA/" << cpt::linalg::gemm_backend_name() << "\n";
         } else {
@@ -588,8 +931,58 @@ int main(int argc, char** argv) {
                   << (model_config.cuda_qkv ? std::string("CUDA/") + cpt::linalg::gemm_backend_name() : "CPU")
                   << "\n";
         std::cout << "Attention core backend: " << (model_config.cuda_attention_core ? "CUDA" : "CPU") << "\n";
+        std::cout << "LayerNorm backend: " << (model_config.cuda_layernorm ? "CUDA" : "CPU") << "\n";
+        std::cout << "Embedding backend: " << (model_config.cuda_embeddings ? "CUDA" : "CPU") << "\n";
         std::cout << "Precision policy: " << precision_policy_name(model_config.precision_policy) << "\n";
+        std::cout << "Linalg execution plan: " << cpt::linalg::execution_plan_summary(linalg_plan) << "\n";
+        for (const cpt::linalg::WorkerDescriptor& worker : linalg_plan.workers) {
+            std::cout << "  worker " << worker.id
+                      << ": " << cpt::linalg::worker_kind_name(worker.kind)
+                      << " role=" << cpt::linalg::worker_role_name(worker.role);
+            if (worker.device_id >= 0) {
+                std::cout << " device=" << worker.device_id;
+            }
+            if (worker.kind == cpt::linalg::WorkerKind::DataParallelRank) {
+                std::cout << " rank=" << worker.rank;
+            }
+            if (!worker.name.empty()) {
+                std::cout << " name=" << worker.name;
+            }
+            std::cout << "\n";
+        }
+        std::cout << "Linalg plugins:";
+        for (const cpt::linalg::PluginDescriptor& plugin : linalg_plan.plugins) {
+            if (plugin.available) {
+                std::cout << " " << plugin.name << "(" << plugin.category << ")";
+            }
+        }
+        std::cout << "\n";
+        std::cout << "Linalg workspaces: " << linalg_runtime->workspace_count() << "\n";
+        for (const cpt::linalg::WorkerDescriptor& worker : linalg_runtime->plan().workers) {
+            if (worker.kind != cpt::linalg::WorkerKind::CudaDevice) {
+                continue;
+            }
+            const cpt::linalg::WorkspaceArena& arena = linalg_runtime->workspace_for_device(worker.device_id);
+            std::cout << "  workspace device=" << arena.device_id()
+                      << " reserved=" << arena.reserved_bytes()
+                      << " used=" << arena.used_bytes() << "\n";
+        }
+        std::cout << "Linalg streams: " << linalg_runtime->stream_count() << "\n";
+        for (const cpt::linalg::WorkerDescriptor& worker : linalg_runtime->plan().workers) {
+            if (worker.kind != cpt::linalg::WorkerKind::CudaDevice) {
+                continue;
+            }
+            const cpt::linalg::Stream& stream = linalg_runtime->stream_for_device(worker.device_id);
+            std::cout << "  stream device=" << stream.device_id
+                      << " handle=" << (stream.handle != nullptr ? "ready" : "null") << "\n";
+        }
         std::cout << "Tensor parallel size: " << model_config.tensor_parallel_size << "\n";
+        std::cout << "Data parallel: rank " << model_config.data_parallel_rank
+                  << "/" << model_config.data_parallel_size << "\n";
+        std::cout << "Collective backend: " << model_config.collective_backend << "\n";
+        if (model_config.data_parallel_size > 1) {
+            std::cout << "Distributed sync dir: " << model_config.distributed_sync_dir << "\n";
+        }
         if (!model_config.device_ids.empty()) {
             std::cout << "CUDA device ids:";
             for (int id : model_config.device_ids) {
@@ -608,7 +1001,7 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "Initializing transformer...\n";
-        Transformer model(model_config);
+        Transformer model(model_config, linalg_runtime.get());
         if (!checkpoint_in.empty()) {
             model.load_checkpoint(checkpoint_in);
             std::cout << "Loaded checkpoint from " << checkpoint_in << " at step " << model.step() << "\n";
@@ -618,7 +1011,10 @@ int main(int argc, char** argv) {
 
         float best_val_loss = std::numeric_limits<float>::infinity();
         while (model.step() < steps) {
-            auto batch = loader.next_batch();
+            if (!loader) {
+                throw std::runtime_error("Training steps require a dataset.");
+            }
+            auto batch = loader->next_batch();
             const auto step_start = std::chrono::steady_clock::now();
             const float loss = model.train_step(batch.input_ids, batch.target_ids);
             const auto step_end = std::chrono::steady_clock::now();
@@ -662,6 +1058,19 @@ int main(int argc, char** argv) {
         if (!checkpoint_out.empty()) {
             model.save_checkpoint(checkpoint_out);
             std::cout << "Final checkpoint saved to " << checkpoint_out << "\n";
+        }
+
+        if (generate) {
+            std::vector<int> prompt_tokens = !prompt_ids_raw.empty() ? parse_prompt_ids(prompt_ids_raw) : bytes_from_prompt(prompt);
+            std::vector<int> generated_tokens = generate_tokens(
+                model,
+                model_config,
+                prompt_tokens,
+                max_new_tokens,
+                temperature,
+                top_k,
+                sample_seed);
+            print_generated_tokens(generated_tokens, data_config.format);
         }
 
         std::cout << "Done.\n";

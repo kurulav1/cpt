@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -160,6 +161,69 @@ void require_finite_vector(const std::vector<float>& values, const std::string& 
     }
 }
 
+size_t align_workspace_offset(size_t value, size_t alignment) {
+    if (alignment == 0) {
+        throw std::runtime_error("Workspace alignment must be positive.");
+    }
+    const size_t remainder = value % alignment;
+    if (remainder == 0) {
+        return value;
+    }
+    const size_t padding = alignment - remainder;
+    if (value > std::numeric_limits<size_t>::max() - padding) {
+        throw std::runtime_error("Workspace alignment overflow.");
+    }
+    return value + padding;
+}
+
+cpt::linalg::WorkspaceArena* active_workspace_for(
+    const TransformerConfig& config,
+    cpt::linalg::LinalgRuntime* linalg_runtime) {
+    if (linalg_runtime == nullptr || linalg_runtime->workspace_count() == 0) {
+        return nullptr;
+    }
+    const int device_id = config.device_ids.empty() ? cpt::linalg::current_device() : config.device_ids.front();
+    return &linalg_runtime->workspace_for_device(device_id);
+}
+
+const cpt::linalg::Stream* active_stream_for(
+    const TransformerConfig& config,
+    cpt::linalg::LinalgRuntime* linalg_runtime) {
+    if (linalg_runtime == nullptr || linalg_runtime->stream_count() == 0) {
+        return nullptr;
+    }
+    const int device_id = config.device_ids.empty() ? cpt::linalg::current_device() : config.device_ids.front();
+    return &linalg_runtime->stream_for_device(device_id);
+}
+
+std::vector<size_t> build_float_workspace_offsets(
+    const std::vector<size_t>& element_counts,
+    size_t alignment,
+    size_t& total_bytes) {
+    std::vector<size_t> offsets;
+    offsets.reserve(element_counts.size());
+    size_t cursor = 0;
+    for (size_t count : element_counts) {
+        cursor = align_workspace_offset(cursor, alignment);
+        offsets.push_back(cursor);
+        if (count > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            throw std::runtime_error("Workspace allocation size overflow.");
+        }
+        const size_t bytes = count * sizeof(float);
+        if (cursor > std::numeric_limits<size_t>::max() - bytes) {
+            throw std::runtime_error("Workspace allocation size overflow.");
+        }
+        cursor += bytes;
+    }
+    total_bytes = cursor;
+    return offsets;
+}
+
+float* workspace_float_at(const cpt::linalg::Workspace& workspace, size_t offset) {
+    char* bytes = static_cast<char*>(workspace.data);
+    return reinterpret_cast<float*>(bytes + offset);
+}
+
 float compute_learning_rate(const TransformerConfig& config, int64_t step) {
     const float base_lr = config.learning_rate;
     if (step <= 0) {
@@ -228,6 +292,123 @@ void adamw_update(
     }
 }
 
+class AdamWDeviceUpdater {
+public:
+    AdamWDeviceUpdater() = default;
+    AdamWDeviceUpdater(const AdamWDeviceUpdater&) = delete;
+    AdamWDeviceUpdater& operator=(const AdamWDeviceUpdater&) = delete;
+
+    void update(
+        std::vector<float>& weights,
+        std::vector<float>& m,
+        std::vector<float>& v,
+        const std::vector<float>& grads,
+        float learning_rate,
+        float beta1,
+        float beta2,
+        float epsilon,
+        float weight_decay,
+        int64_t step,
+        bool apply_weight_decay,
+        const char* parameter_name) {
+        const size_t count = weights.size();
+        if (m.size() != count || v.size() != count || grads.size() != count) {
+            throw std::runtime_error("AdamW state size mismatch while updating " + std::string(parameter_name));
+        }
+        if (count == 0) {
+            return;
+        }
+        if (count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error("AdamW parameter too large for current CUDA kernel: " + std::string(parameter_name));
+        }
+
+        d_weights_.resize(count);
+        d_m_.resize(count);
+        d_v_.resize(count);
+        d_grads_.resize(count);
+        d_invalid_count_.resize(1);
+
+        cpt::linalg::copy_host_to_device(d_weights_.data(), weights.data(), count * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_m_.data(), m.data(), count * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_v_.data(), v.data(), count * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_grads_.data(), grads.data(), count * sizeof(float));
+        cpt::linalg::adamw_update_device(
+            d_weights_.data(),
+            d_m_.data(),
+            d_v_.data(),
+            d_grads_.data(),
+            d_invalid_count_.data(),
+            static_cast<int>(count),
+            learning_rate,
+            beta1,
+            beta2,
+            epsilon,
+            weight_decay,
+            step,
+            apply_weight_decay);
+
+        int invalid_count = 0;
+        cpt::linalg::copy_device_to_host(&invalid_count, d_invalid_count_.data(), sizeof(int));
+        if (invalid_count != 0) {
+            throw std::runtime_error("Non-finite value encountered while updating " + std::string(parameter_name));
+        }
+
+        cpt::linalg::copy_device_to_host(weights.data(), d_weights_.data(), count * sizeof(float));
+        cpt::linalg::copy_device_to_host(m.data(), d_m_.data(), count * sizeof(float));
+        cpt::linalg::copy_device_to_host(v.data(), d_v_.data(), count * sizeof(float));
+    }
+
+private:
+    cpt::linalg::DeviceBuffer d_weights_;
+    cpt::linalg::DeviceBuffer d_m_;
+    cpt::linalg::DeviceBuffer d_v_;
+    cpt::linalg::DeviceBuffer d_grads_;
+    cpt::linalg::IntDeviceBuffer d_invalid_count_;
+};
+
+void adamw_update_parameter(
+    const TransformerConfig& config,
+    AdamWDeviceUpdater& cuda_updater,
+    std::vector<float>& weights,
+    std::vector<float>& m,
+    std::vector<float>& v,
+    const std::vector<float>& grads,
+    float learning_rate,
+    int64_t step,
+    bool apply_weight_decay,
+    const char* parameter_name) {
+    if (config.cuda_optimizer) {
+        cuda_updater.update(
+            weights,
+            m,
+            v,
+            grads,
+            learning_rate,
+            config.adam_beta1,
+            config.adam_beta2,
+            config.adam_epsilon,
+            config.weight_decay,
+            step,
+            apply_weight_decay,
+            parameter_name);
+        return;
+    }
+
+    adamw_update(
+        weights,
+        m,
+        v,
+        grads,
+        learning_rate,
+        config.adam_beta1,
+        config.adam_beta2,
+        config.adam_epsilon,
+        config.weight_decay,
+        step,
+        apply_weight_decay,
+        parameter_name);
+}
+
 template <typename T>
 void write_binary(std::ostream& out, const T& value) {
     out.write(reinterpret_cast<const char*>(&value), sizeof(T));
@@ -286,6 +467,68 @@ void scale_gradients(const std::vector<std::vector<float>*>& grads, float scale)
     }
 }
 
+std::vector<std::uint64_t> gradient_sizes(const std::vector<std::vector<float>*>& grads) {
+    std::vector<std::uint64_t> sizes;
+    sizes.reserve(grads.size());
+    for (const std::vector<float>* grad : grads) {
+        sizes.push_back(static_cast<std::uint64_t>(grad->size()));
+    }
+    return sizes;
+}
+
+std::uint64_t total_gradient_size(const std::vector<std::uint64_t>& sizes) {
+    std::uint64_t total = 0;
+    for (std::uint64_t size : sizes) {
+        total += size;
+    }
+    return total;
+}
+
+std::vector<float> flatten_gradients(const std::vector<std::vector<float>*>& grads, std::uint64_t total_size) {
+    std::vector<float> flat(static_cast<size_t>(total_size), 0.0f);
+    size_t offset = 0;
+    for (const std::vector<float>* grad : grads) {
+        std::copy(grad->begin(), grad->end(), flat.begin() + static_cast<std::ptrdiff_t>(offset));
+        offset += grad->size();
+    }
+    return flat;
+}
+
+void scatter_flattened_gradients(const std::vector<float>& flat, const std::vector<std::vector<float>*>& grads) {
+    size_t offset = 0;
+    for (std::vector<float>* grad : grads) {
+        std::copy(
+            flat.begin() + static_cast<std::ptrdiff_t>(offset),
+            flat.begin() + static_cast<std::ptrdiff_t>(offset + grad->size()),
+            grad->begin());
+        offset += grad->size();
+    }
+}
+
+void average_gradients_distributed(const TransformerConfig& config, int64_t optimizer_step, const std::vector<std::vector<float>*>& grads) {
+    if (config.data_parallel_size <= 1) {
+        return;
+    }
+    if (config.distributed_sync_dir.empty()) {
+        throw std::runtime_error("data_parallel_size > 1 requires distributed_sync_dir.");
+    }
+
+    const std::vector<std::uint64_t> sizes = gradient_sizes(grads);
+    const std::uint64_t total_size = total_gradient_size(sizes);
+    std::vector<float> local_flat = flatten_gradients(grads, total_size);
+
+    cpt::linalg::DistributedContext distributed_context;
+    distributed_context.world_size = config.data_parallel_size;
+    distributed_context.rank = config.data_parallel_rank;
+    distributed_context.collective_backend = cpt::linalg::parse_collective_backend(config.collective_backend);
+    distributed_context.sync_dir = config.distributed_sync_dir;
+    distributed_context.timeout_ms = config.distributed_timeout_ms;
+
+    std::vector<float> averaged;
+    cpt::linalg::all_reduce_average(distributed_context, optimizer_step, sizes, local_flat, averaged);
+    scatter_flattened_gradients(averaged, grads);
+}
+
 float clip_gradients_by_global_norm(const std::vector<std::vector<float>*>& grads, float max_norm) {
     if (max_norm <= 0.0f) {
         return 1.0f;
@@ -334,9 +577,83 @@ public:
     void init_parameters() override {
         initialize_vector_random(token_embeddings_);
         initialize_vector_random(pos_embeddings_);
+        device_weights_dirty_ = true;
     }
 
     void encode(const std::vector<int>& input_ids, std::vector<float>& output) override {
+        validate_input_ids(input_ids);
+        if (use_cuda()) {
+            encode_cuda(input_ids, output);
+            return;
+        }
+        encode_cpu(input_ids, output);
+    }
+
+    void zero_gradients() override {
+        zero_vector(grad_token_);
+        zero_vector(grad_pos_);
+    }
+
+    void backward(const std::vector<int>& input_ids, const std::vector<float>& grad_output) override {
+        validate_input_ids(input_ids);
+        if (use_cuda()) {
+            backward_cuda(input_ids, grad_output);
+            return;
+        }
+        backward_cpu(input_ids, grad_output);
+    }
+
+    void append_gradient_views(std::vector<std::vector<float>*>& grads) override {
+        grads.push_back(&grad_token_);
+        grads.push_back(&grad_pos_);
+    }
+
+    void apply_gradients(float learning_rate, int64_t step) override {
+        adamw_update_parameter(
+            config_, optimizer_, token_embeddings_, token_m_, token_v_, grad_token_, learning_rate, step, true, "token_embeddings");
+        adamw_update_parameter(
+            config_, optimizer_, pos_embeddings_, pos_m_, pos_v_, grad_pos_, learning_rate, step, false, "pos_embeddings");
+        device_weights_dirty_ = true;
+    }
+
+    void save(std::ostream& out) const {
+        write_vector(out, token_embeddings_);
+        write_vector(out, pos_embeddings_);
+        write_vector(out, token_m_);
+        write_vector(out, token_v_);
+        write_vector(out, pos_m_);
+        write_vector(out, pos_v_);
+    }
+
+    void load(std::istream& in) {
+        read_vector(in, token_embeddings_);
+        read_vector(in, pos_embeddings_);
+        read_vector(in, token_m_);
+        read_vector(in, token_v_);
+        read_vector(in, pos_m_);
+        read_vector(in, pos_v_);
+        device_weights_dirty_ = true;
+    }
+
+private:
+    bool use_cuda() const {
+        return config_.cuda_embeddings;
+    }
+
+    void validate_input_ids(const std::vector<int>& input_ids) const {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        if (input_ids.size() < static_cast<size_t>(batch_tokens)) {
+            throw std::runtime_error("Embedding input is smaller than the configured batch shape.");
+        }
+        for (int idx = 0; idx < batch_tokens; ++idx) {
+            const int token_id = input_ids[idx];
+            if (token_id < 0 || token_id >= config_.vocab_size) {
+                throw std::runtime_error("Token id out of range for embedding table.");
+            }
+        }
+    }
+
+    void encode_cpu(const std::vector<int>& input_ids, std::vector<float>& output) {
         const int batch_tokens = config_.batch_size * config_.seq_len;
         const int d_model = config_.d_model;
         const int seq_len = config_.seq_len;
@@ -358,12 +675,7 @@ public:
         }
     }
 
-    void zero_gradients() override {
-        zero_vector(grad_token_);
-        zero_vector(grad_pos_);
-    }
-
-    void backward(const std::vector<int>& input_ids, const std::vector<float>& grad_output) override {
+    void backward_cpu(const std::vector<int>& input_ids, const std::vector<float>& grad_output) {
         std::vector<float> grad_token(token_embeddings_.size(), 0.0f);
         std::vector<float> grad_pos(pos_embeddings_.size(), 0.0f);
         const int d_model = config_.d_model;
@@ -387,39 +699,88 @@ public:
         add_in_place(grad_pos_, grad_pos);
     }
 
-    void append_gradient_views(std::vector<std::vector<float>*>& grads) override {
-        grads.push_back(&grad_token_);
-        grads.push_back(&grad_pos_);
+    void ensure_device_buffers() {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const size_t activation_size = static_cast<size_t>(batch_tokens) * config_.d_model;
+
+        d_input_ids_.resize(static_cast<size_t>(batch_tokens));
+        d_token_embeddings_.resize(token_embeddings_.size());
+        d_pos_embeddings_.resize(pos_embeddings_.size());
+        d_output_.resize(activation_size);
+        d_grad_output_.resize(activation_size);
+        d_grad_token_scratch_.resize(token_embeddings_.size());
+        d_grad_pos_scratch_.resize(pos_embeddings_.size());
     }
 
-    void apply_gradients(float learning_rate, int64_t step) override {
-        adamw_update(
-            token_embeddings_, token_m_, token_v_, grad_token_, learning_rate,
-            config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "token_embeddings");
-        adamw_update(
-            pos_embeddings_, pos_m_, pos_v_, grad_pos_, learning_rate,
-            config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "pos_embeddings");
+    void upload_weights_if_needed() {
+        if (!device_weights_dirty_) {
+            return;
+        }
+        ensure_device_buffers();
+        cpt::linalg::copy_host_to_device(d_token_embeddings_.data(), token_embeddings_.data(), token_embeddings_.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_pos_embeddings_.data(), pos_embeddings_.data(), pos_embeddings_.size() * sizeof(float));
+        device_weights_dirty_ = false;
     }
 
-    void save(std::ostream& out) const {
-        write_vector(out, token_embeddings_);
-        write_vector(out, pos_embeddings_);
-        write_vector(out, token_m_);
-        write_vector(out, token_v_);
-        write_vector(out, pos_m_);
-        write_vector(out, pos_v_);
+    void upload_input_ids(const std::vector<int>& input_ids) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        cpt::linalg::copy_host_to_device(d_input_ids_.data(), input_ids.data(), static_cast<size_t>(batch_tokens) * sizeof(int));
     }
 
-    void load(std::istream& in) {
-        read_vector(in, token_embeddings_);
-        read_vector(in, pos_embeddings_);
-        read_vector(in, token_m_);
-        read_vector(in, token_v_);
-        read_vector(in, pos_m_);
-        read_vector(in, pos_v_);
+    void encode_cuda(const std::vector<int>& input_ids, std::vector<float>& output) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const size_t output_size = static_cast<size_t>(batch_tokens) * config_.d_model;
+        output.assign(output_size, 0.0f);
+
+        ensure_device_buffers();
+        upload_weights_if_needed();
+        upload_input_ids(input_ids);
+        cpt::linalg::embedding_forward_device(
+            d_input_ids_.data(),
+            d_token_embeddings_.data(),
+            d_pos_embeddings_.data(),
+            d_output_.data(),
+            config_.batch_size,
+            config_.seq_len,
+            config_.d_model);
+        cpt::linalg::copy_device_to_host(output.data(), d_output_.data(), output.size() * sizeof(float));
     }
 
-private:
+    void backward_cuda(const std::vector<int>& input_ids, const std::vector<float>& grad_output) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const size_t activation_size = static_cast<size_t>(batch_tokens) * config_.d_model;
+        if (grad_output.size() < activation_size) {
+            throw std::runtime_error("Embedding gradient is smaller than the configured batch shape.");
+        }
+
+        ensure_device_buffers();
+        upload_weights_if_needed();
+        upload_input_ids(input_ids);
+        cpt::linalg::copy_host_to_device(d_grad_output_.data(), grad_output.data(), activation_size * sizeof(float));
+        cpt::linalg::embedding_backward_device(
+            d_input_ids_.data(),
+            d_grad_output_.data(),
+            d_grad_token_scratch_.data(),
+            d_grad_pos_scratch_.data(),
+            config_.batch_size,
+            config_.vocab_size,
+            config_.seq_len,
+            config_.d_model);
+
+        embedding_grad_token_scratch_.assign(token_embeddings_.size(), 0.0f);
+        embedding_grad_pos_scratch_.assign(pos_embeddings_.size(), 0.0f);
+        cpt::linalg::copy_device_to_host(
+            embedding_grad_token_scratch_.data(),
+            d_grad_token_scratch_.data(),
+            embedding_grad_token_scratch_.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(
+            embedding_grad_pos_scratch_.data(),
+            d_grad_pos_scratch_.data(),
+            embedding_grad_pos_scratch_.size() * sizeof(float));
+        add_in_place(grad_token_, embedding_grad_token_scratch_);
+        add_in_place(grad_pos_, embedding_grad_pos_scratch_);
+    }
+
     const TransformerConfig& config_;
     std::vector<float> token_embeddings_;
     std::vector<float> pos_embeddings_;
@@ -429,12 +790,30 @@ private:
     std::vector<float> token_v_;
     std::vector<float> pos_m_;
     std::vector<float> pos_v_;
+    cpt::linalg::IntDeviceBuffer d_input_ids_;
+    cpt::linalg::DeviceBuffer d_token_embeddings_;
+    cpt::linalg::DeviceBuffer d_pos_embeddings_;
+    cpt::linalg::DeviceBuffer d_output_;
+    cpt::linalg::DeviceBuffer d_grad_output_;
+    cpt::linalg::DeviceBuffer d_grad_token_scratch_;
+    cpt::linalg::DeviceBuffer d_grad_pos_scratch_;
+    std::vector<float> embedding_grad_token_scratch_;
+    std::vector<float> embedding_grad_pos_scratch_;
+    AdamWDeviceUpdater optimizer_;
+    bool device_weights_dirty_ = true;
 };
 
 class DecoderBlockRuntime final : public IBlockRuntime {
+private:
+    enum class LayerNormSlot {
+        Ln1,
+        Ln2,
+    };
+
 public:
-    explicit DecoderBlockRuntime(const TransformerConfig& config)
-        : config_(config) {
+    explicit DecoderBlockRuntime(const TransformerConfig& config, cpt::linalg::LinalgRuntime* linalg_runtime)
+        : config_(config),
+          linalg_runtime_(linalg_runtime) {
         const size_t d_model = static_cast<size_t>(config_.d_model);
         const size_t d_ff = static_cast<size_t>(config_.d_ff);
         const size_t n_heads = static_cast<size_t>(config_.n_heads);
@@ -508,6 +887,7 @@ public:
         ffn_device_weights_dirty_ = true;
         attention_output_device_weights_dirty_ = true;
         qkv_device_weights_dirty_ = true;
+        layernorm_device_weights_dirty_ = true;
     }
 
     void forward(const std::vector<float>& input, std::vector<float>& output) override {
@@ -557,11 +937,24 @@ public:
             forward_attention_output_cpu(batch_tokens);
         }
 
-        for (size_t i = 0; i < attn_residual_.size(); ++i) {
-            attn_residual_[i] = input_cache_[i] + attn_linear_out_[i];
+        const bool attn_residual_on_device = can_compute_attention_residual_on_device();
+        if (attn_residual_on_device) {
+            compute_attention_residual_cuda();
+        } else {
+            for (size_t i = 0; i < attn_residual_.size(); ++i) {
+                attn_residual_[i] = input_cache_[i] + attn_linear_out_[i];
+            }
         }
 
-        layer_norm_forward(attn_residual_, ln1_output_, ln1_xhat_, ln1_inv_std_, ln1_scale_, ln1_bias_, batch_tokens, d_model);
+        if (use_cuda_layernorm()) {
+            if (attn_residual_on_device) {
+                forward_layer_norm_cuda_from_device(d_ln1_input_norm_, ln1_output_, LayerNormSlot::Ln1);
+            } else {
+                forward_layer_norm_cuda(attn_residual_, ln1_output_, LayerNormSlot::Ln1);
+            }
+        } else {
+            layer_norm_forward(attn_residual_, ln1_output_, ln1_xhat_, ln1_inv_std_, ln1_scale_, ln1_bias_, batch_tokens, d_model);
+        }
 
         if (use_cuda_ffn()) {
             forward_ffn_cuda(batch_tokens);
@@ -569,11 +962,24 @@ public:
             forward_ffn_cpu(batch_tokens);
         }
 
-        for (size_t i = 0; i < final_residual_.size(); ++i) {
-            final_residual_[i] = attn_residual_[i] + ffn_out_[i];
+        const bool final_residual_on_device = can_compute_final_residual_on_device();
+        if (final_residual_on_device) {
+            compute_final_residual_cuda();
+        } else {
+            for (size_t i = 0; i < final_residual_.size(); ++i) {
+                final_residual_[i] = attn_residual_[i] + ffn_out_[i];
+            }
         }
 
-        layer_norm_forward(final_residual_, output_cache_, ln2_xhat_, ln2_inv_std_, ln2_scale_, ln2_bias_, batch_tokens, d_model);
+        if (use_cuda_layernorm()) {
+            if (final_residual_on_device) {
+                forward_layer_norm_cuda_from_device(d_ln2_input_norm_, output_cache_, LayerNormSlot::Ln2);
+            } else {
+                forward_layer_norm_cuda(final_residual_, output_cache_, LayerNormSlot::Ln2);
+            }
+        } else {
+            layer_norm_forward(final_residual_, output_cache_, ln2_xhat_, ln2_inv_std_, ln2_scale_, ln2_bias_, batch_tokens, d_model);
+        }
         output = output_cache_;
     }
 
@@ -605,16 +1011,20 @@ public:
         std::vector<float> grad_ln2_input;
         std::vector<float> grad_ln2_scale;
         std::vector<float> grad_ln2_bias;
-        layer_norm_backward(
-            grad_output,
-            grad_ln2_input,
-            ln2_xhat_,
-            ln2_inv_std_,
-            ln2_scale_,
-            grad_ln2_scale,
-            grad_ln2_bias,
-            batch_tokens,
-            d_model);
+        if (use_cuda_layernorm()) {
+            backward_layer_norm_cuda(grad_output, grad_ln2_input, grad_ln2_scale, grad_ln2_bias, LayerNormSlot::Ln2, false);
+        } else {
+            layer_norm_backward(
+                grad_output,
+                grad_ln2_input,
+                ln2_xhat_,
+                ln2_inv_std_,
+                ln2_scale_,
+                grad_ln2_scale,
+                grad_ln2_bias,
+                batch_tokens,
+                d_model);
+        }
 
         std::vector<float> grad_attn_residual = grad_ln2_input;
         std::vector<float> grad_ffn_out = grad_ln2_input;
@@ -633,16 +1043,26 @@ public:
         std::vector<float> grad_ln1_input;
         std::vector<float> grad_ln1_scale;
         std::vector<float> grad_ln1_bias;
-        layer_norm_backward(
-            grad_ln1_output,
-            grad_ln1_input,
-            ln1_xhat_,
-            ln1_inv_std_,
-            ln1_scale_,
-            grad_ln1_scale,
-            grad_ln1_bias,
-            batch_tokens,
-            d_model);
+        if (use_cuda_layernorm()) {
+            backward_layer_norm_cuda(
+                grad_ln1_output,
+                grad_ln1_input,
+                grad_ln1_scale,
+                grad_ln1_bias,
+                LayerNormSlot::Ln1,
+                use_cuda_ffn());
+        } else {
+            layer_norm_backward(
+                grad_ln1_output,
+                grad_ln1_input,
+                ln1_xhat_,
+                ln1_inv_std_,
+                ln1_scale_,
+                grad_ln1_scale,
+                grad_ln1_bias,
+                batch_tokens,
+                d_model);
+        }
 
         for (size_t i = 0; i < grad_attn_residual.size(); ++i) {
             grad_attn_residual[i] += grad_ln1_input[i];
@@ -709,23 +1129,24 @@ public:
     }
 
     void apply_gradients(float learning_rate, int64_t step) override {
-        adamw_update(wq_, wq_m_, wq_v_, grad_wq_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "attention.wq");
-        adamw_update(wk_, wk_m_, wk_v_, grad_wk_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "attention.wk");
-        adamw_update(wv_, wv_m_, wv_v_, grad_wv_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "attention.wv");
-        adamw_update(wo_, wo_m_, wo_v_, grad_wo_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "attention.wo");
-        adamw_update(ffn_w1_, ffn_w1_m_, ffn_w1_v_, grad_ffn_w1_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "ffn.w1");
-        adamw_update(ffn_w2_, ffn_w2_m_, ffn_w2_v_, grad_ffn_w2_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "ffn.w2");
-        adamw_update(ln1_scale_, ln1_scale_m_, ln1_scale_v_, grad_ln1_scale_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ln1.scale");
-        adamw_update(ln1_bias_, ln1_bias_m_, ln1_bias_v_, grad_ln1_bias_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ln1.bias");
-        adamw_update(ln2_scale_, ln2_scale_m_, ln2_scale_v_, grad_ln2_scale_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ln2.scale");
-        adamw_update(ln2_bias_, ln2_bias_m_, ln2_bias_v_, grad_ln2_bias_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ln2.bias");
+        adamw_update_parameter(config_, optimizer_, wq_, wq_m_, wq_v_, grad_wq_, learning_rate, step, true, "attention.wq");
+        adamw_update_parameter(config_, optimizer_, wk_, wk_m_, wk_v_, grad_wk_, learning_rate, step, true, "attention.wk");
+        adamw_update_parameter(config_, optimizer_, wv_, wv_m_, wv_v_, grad_wv_, learning_rate, step, true, "attention.wv");
+        adamw_update_parameter(config_, optimizer_, wo_, wo_m_, wo_v_, grad_wo_, learning_rate, step, true, "attention.wo");
+        adamw_update_parameter(config_, optimizer_, ffn_w1_, ffn_w1_m_, ffn_w1_v_, grad_ffn_w1_, learning_rate, step, true, "ffn.w1");
+        adamw_update_parameter(config_, optimizer_, ffn_w2_, ffn_w2_m_, ffn_w2_v_, grad_ffn_w2_, learning_rate, step, true, "ffn.w2");
+        adamw_update_parameter(config_, optimizer_, ln1_scale_, ln1_scale_m_, ln1_scale_v_, grad_ln1_scale_, learning_rate, step, false, "ln1.scale");
+        adamw_update_parameter(config_, optimizer_, ln1_bias_, ln1_bias_m_, ln1_bias_v_, grad_ln1_bias_, learning_rate, step, false, "ln1.bias");
+        adamw_update_parameter(config_, optimizer_, ln2_scale_, ln2_scale_m_, ln2_scale_v_, grad_ln2_scale_, learning_rate, step, false, "ln2.scale");
+        adamw_update_parameter(config_, optimizer_, ln2_bias_, ln2_bias_m_, ln2_bias_v_, grad_ln2_bias_, learning_rate, step, false, "ln2.bias");
         if (config_.architecture.use_bias) {
-            adamw_update(ffn_b1_, ffn_b1_m_, ffn_b1_v_, grad_ffn_b1_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ffn.b1");
-            adamw_update(ffn_b2_, ffn_b2_m_, ffn_b2_v_, grad_ffn_b2_, learning_rate, config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, false, "ffn.b2");
+            adamw_update_parameter(config_, optimizer_, ffn_b1_, ffn_b1_m_, ffn_b1_v_, grad_ffn_b1_, learning_rate, step, false, "ffn.b1");
+            adamw_update_parameter(config_, optimizer_, ffn_b2_, ffn_b2_m_, ffn_b2_v_, grad_ffn_b2_, learning_rate, step, false, "ffn.b2");
         }
         ffn_device_weights_dirty_ = true;
         attention_output_device_weights_dirty_ = true;
         qkv_device_weights_dirty_ = true;
+        layernorm_device_weights_dirty_ = true;
     }
 
     void save(std::ostream& out) const {
@@ -753,6 +1174,7 @@ public:
         ffn_device_weights_dirty_ = true;
         attention_output_device_weights_dirty_ = true;
         qkv_device_weights_dirty_ = true;
+        layernorm_device_weights_dirty_ = true;
     }
 
 private:
@@ -770,6 +1192,196 @@ private:
 
     bool use_cuda_ffn() const {
         return config_.cuda_ffn;
+    }
+
+    bool use_cuda_layernorm() const {
+        return config_.cuda_layernorm;
+    }
+
+    bool can_compute_attention_residual_on_device() const {
+        return use_cuda_qkv() && use_cuda_attention_output() && use_cuda_layernorm();
+    }
+
+    bool can_compute_final_residual_on_device() const {
+        return use_cuda_ffn() && use_cuda_layernorm();
+    }
+
+    cpt::linalg::WorkspaceArena* active_workspace() const {
+        return active_workspace_for(config_, linalg_runtime_);
+    }
+
+    const cpt::linalg::Stream* active_stream() const {
+        return active_stream_for(config_, linalg_runtime_);
+    }
+
+    int activation_count() const {
+        return config_.batch_size * config_.seq_len * config_.d_model;
+    }
+
+    void ensure_layernorm_device_buffers() {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const size_t activation_size = static_cast<size_t>(batch_tokens) * config_.d_model;
+        const size_t parameter_size = static_cast<size_t>(config_.d_model);
+
+        d_ln1_input_norm_.resize(activation_size);
+        d_ln1_output_.resize(activation_size);
+        d_ln1_xhat_.resize(activation_size);
+        d_ln1_inv_std_.resize(static_cast<size_t>(batch_tokens));
+        d_ln1_scale_.resize(parameter_size);
+        d_ln1_bias_.resize(parameter_size);
+        d_grad_ln1_output_.resize(activation_size);
+        d_grad_ln1_input_norm_.resize(activation_size);
+        d_grad_ln1_scale_.resize(parameter_size);
+        d_grad_ln1_bias_.resize(parameter_size);
+
+        d_ln2_input_norm_.resize(activation_size);
+        d_ln2_output_.resize(activation_size);
+        d_ln2_xhat_.resize(activation_size);
+        d_ln2_inv_std_.resize(static_cast<size_t>(batch_tokens));
+        d_ln2_scale_.resize(parameter_size);
+        d_ln2_bias_.resize(parameter_size);
+        d_grad_ln2_output_norm_.resize(activation_size);
+        d_grad_ln2_input_norm_.resize(activation_size);
+        d_grad_ln2_scale_.resize(parameter_size);
+        d_grad_ln2_bias_.resize(parameter_size);
+    }
+
+    void upload_layernorm_weights_if_needed() {
+        if (!layernorm_device_weights_dirty_) {
+            return;
+        }
+        ensure_layernorm_device_buffers();
+        cpt::linalg::copy_host_to_device(d_ln1_scale_.data(), ln1_scale_.data(), ln1_scale_.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_ln1_bias_.data(), ln1_bias_.data(), ln1_bias_.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_ln2_scale_.data(), ln2_scale_.data(), ln2_scale_.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(d_ln2_bias_.data(), ln2_bias_.data(), ln2_bias_.size() * sizeof(float));
+        layernorm_device_weights_dirty_ = false;
+    }
+
+    void compute_attention_residual_cuda() {
+        ensure_layernorm_device_buffers();
+        cpt::linalg::add_device(
+            d_input_cache_.data(),
+            d_attn_linear_out_.data(),
+            d_ln1_input_norm_.data(),
+            activation_count());
+    }
+
+    void compute_final_residual_cuda() {
+        ensure_layernorm_device_buffers();
+        cpt::linalg::add_device(
+            d_ln1_input_norm_.data(),
+            d_ffn_out_.data(),
+            d_ln2_input_norm_.data(),
+            activation_count());
+    }
+
+    void forward_layer_norm_cuda(
+        const std::vector<float>& input,
+        std::vector<float>& output,
+        LayerNormSlot slot) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const int d_model = config_.d_model;
+        output.assign(static_cast<size_t>(batch_tokens) * d_model, 0.0f);
+
+        ensure_layernorm_device_buffers();
+        upload_layernorm_weights_if_needed();
+
+        cpt::linalg::DeviceBuffer& d_input = (slot == LayerNormSlot::Ln1) ? d_ln1_input_norm_ : d_ln2_input_norm_;
+        cpt::linalg::DeviceBuffer& d_output = (slot == LayerNormSlot::Ln1) ? d_ln1_output_ : d_ln2_output_;
+        cpt::linalg::DeviceBuffer& d_xhat = (slot == LayerNormSlot::Ln1) ? d_ln1_xhat_ : d_ln2_xhat_;
+        cpt::linalg::DeviceBuffer& d_inv_std = (slot == LayerNormSlot::Ln1) ? d_ln1_inv_std_ : d_ln2_inv_std_;
+        cpt::linalg::DeviceBuffer& d_scale = (slot == LayerNormSlot::Ln1) ? d_ln1_scale_ : d_ln2_scale_;
+        cpt::linalg::DeviceBuffer& d_bias = (slot == LayerNormSlot::Ln1) ? d_ln1_bias_ : d_ln2_bias_;
+
+        cpt::linalg::copy_host_to_device(d_input.data(), input.data(), input.size() * sizeof(float));
+        cpt::linalg::layer_norm_forward_device(
+            d_input.data(),
+            d_output.data(),
+            d_xhat.data(),
+            d_inv_std.data(),
+            batch_tokens,
+            d_model,
+            d_scale.data(),
+            d_bias.data(),
+            kLayerNormEps);
+        cpt::linalg::copy_device_to_host(output.data(), d_output.data(), output.size() * sizeof(float));
+    }
+
+    void forward_layer_norm_cuda_from_device(
+        cpt::linalg::DeviceBuffer& d_input,
+        std::vector<float>& output,
+        LayerNormSlot slot) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const int d_model = config_.d_model;
+        output.assign(static_cast<size_t>(batch_tokens) * d_model, 0.0f);
+
+        ensure_layernorm_device_buffers();
+        upload_layernorm_weights_if_needed();
+
+        cpt::linalg::DeviceBuffer& d_output = (slot == LayerNormSlot::Ln1) ? d_ln1_output_ : d_ln2_output_;
+        cpt::linalg::DeviceBuffer& d_xhat = (slot == LayerNormSlot::Ln1) ? d_ln1_xhat_ : d_ln2_xhat_;
+        cpt::linalg::DeviceBuffer& d_inv_std = (slot == LayerNormSlot::Ln1) ? d_ln1_inv_std_ : d_ln2_inv_std_;
+        cpt::linalg::DeviceBuffer& d_scale = (slot == LayerNormSlot::Ln1) ? d_ln1_scale_ : d_ln2_scale_;
+        cpt::linalg::DeviceBuffer& d_bias = (slot == LayerNormSlot::Ln1) ? d_ln1_bias_ : d_ln2_bias_;
+
+        cpt::linalg::layer_norm_forward_device(
+            d_input.data(),
+            d_output.data(),
+            d_xhat.data(),
+            d_inv_std.data(),
+            batch_tokens,
+            d_model,
+            d_scale.data(),
+            d_bias.data(),
+            kLayerNormEps);
+        cpt::linalg::copy_device_to_host(output.data(), d_output.data(), output.size() * sizeof(float));
+    }
+
+    void backward_layer_norm_cuda(
+        const std::vector<float>& grad_output,
+        std::vector<float>& grad_input,
+        std::vector<float>& grad_scale,
+        std::vector<float>& grad_bias,
+        LayerNormSlot slot,
+        bool grad_output_already_on_device) {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const int d_model = config_.d_model;
+        const size_t activation_size = static_cast<size_t>(batch_tokens) * d_model;
+
+        grad_input.assign(activation_size, 0.0f);
+        grad_scale.assign(static_cast<size_t>(d_model), 0.0f);
+        grad_bias.assign(static_cast<size_t>(d_model), 0.0f);
+
+        ensure_layernorm_device_buffers();
+        upload_layernorm_weights_if_needed();
+
+        cpt::linalg::DeviceBuffer& d_grad_output =
+            (slot == LayerNormSlot::Ln1) ? d_grad_ln1_output_ : d_grad_ln2_output_norm_;
+        cpt::linalg::DeviceBuffer& d_grad_input =
+            (slot == LayerNormSlot::Ln1) ? d_grad_ln1_input_norm_ : d_grad_ln2_input_norm_;
+        cpt::linalg::DeviceBuffer& d_xhat = (slot == LayerNormSlot::Ln1) ? d_ln1_xhat_ : d_ln2_xhat_;
+        cpt::linalg::DeviceBuffer& d_inv_std = (slot == LayerNormSlot::Ln1) ? d_ln1_inv_std_ : d_ln2_inv_std_;
+        cpt::linalg::DeviceBuffer& d_scale = (slot == LayerNormSlot::Ln1) ? d_ln1_scale_ : d_ln2_scale_;
+        cpt::linalg::DeviceBuffer& d_grad_scale = (slot == LayerNormSlot::Ln1) ? d_grad_ln1_scale_ : d_grad_ln2_scale_;
+        cpt::linalg::DeviceBuffer& d_grad_bias = (slot == LayerNormSlot::Ln1) ? d_grad_ln1_bias_ : d_grad_ln2_bias_;
+
+        if (!grad_output_already_on_device) {
+            cpt::linalg::copy_host_to_device(d_grad_output.data(), grad_output.data(), grad_output.size() * sizeof(float));
+        }
+        cpt::linalg::layer_norm_backward_device(
+            d_grad_output.data(),
+            d_xhat.data(),
+            d_inv_std.data(),
+            d_scale.data(),
+            d_grad_input.data(),
+            d_grad_scale.data(),
+            d_grad_bias.data(),
+            batch_tokens,
+            d_model);
+        cpt::linalg::copy_device_to_host(grad_input.data(), d_grad_input.data(), grad_input.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_scale.data(), d_grad_scale.data(), grad_scale.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_bias.data(), d_grad_bias.data(), grad_bias.size() * sizeof(float));
     }
 
     void ensure_attention_core_device_buffers() {
@@ -985,6 +1597,12 @@ private:
         d_q_.resize(activation_size);
         d_k_.resize(activation_size);
         d_v_.resize(activation_size);
+    }
+
+    void ensure_persistent_qkv_backward_scratch() {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        const size_t activation_size = static_cast<size_t>(batch_tokens) * config_.d_model;
+        const size_t weight_size = static_cast<size_t>(config_.d_model) * config_.d_model;
         d_grad_q_.resize(activation_size);
         d_grad_k_.resize(activation_size);
         d_grad_v_.resize(activation_size);
@@ -1039,9 +1657,17 @@ private:
         ensure_qkv_device_buffers();
         upload_qkv_weights_if_needed();
         cpt::linalg::copy_host_to_device(d_input_cache_.data(), input_cache_.data(), input_cache_.size() * sizeof(float));
-        cpt::linalg::matmul_device(d_input_cache_.data(), d_wq_row_.data(), d_q_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::matmul_device(d_input_cache_.data(), d_wk_row_.data(), d_k_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::matmul_device(d_input_cache_.data(), d_wv_row_.data(), d_v_.data(), batch_tokens, d_model, d_model);
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_device_on_stream(*stream, d_input_cache_.data(), d_wq_row_.data(), d_q_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_device_on_stream(*stream, d_input_cache_.data(), d_wk_row_.data(), d_k_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_device_on_stream(*stream, d_input_cache_.data(), d_wv_row_.data(), d_v_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_device(d_input_cache_.data(), d_wq_row_.data(), d_q_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_device(d_input_cache_.data(), d_wk_row_.data(), d_k_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_device(d_input_cache_.data(), d_wv_row_.data(), d_v_.data(), batch_tokens, d_model, d_model);
+        }
         cpt::linalg::copy_device_to_host(q_.data(), d_q_.data(), q_.size() * sizeof(float));
         cpt::linalg::copy_device_to_host(k_.data(), d_k_.data(), k_.size() * sizeof(float));
         cpt::linalg::copy_device_to_host(v_.data(), d_v_.data(), v_.size() * sizeof(float));
@@ -1082,10 +1708,10 @@ private:
         }
     }
 
-    void copy_and_unpack_qkv_gradient(cpt::linalg::DeviceBuffer& device_gradient, std::vector<float>& packed_gradient) {
+    void copy_and_unpack_qkv_gradient(const float* device_gradient, std::vector<float>& packed_gradient) {
         qkv_grad_row_scratch_.resize(static_cast<size_t>(config_.d_model) * config_.d_model);
         cpt::linalg::copy_device_to_host(
-            qkv_grad_row_scratch_.data(), device_gradient.data(), qkv_grad_row_scratch_.size() * sizeof(float));
+            qkv_grad_row_scratch_.data(), device_gradient, qkv_grad_row_scratch_.size() * sizeof(float));
         unpack_qkv_weight_gradient(qkv_grad_row_scratch_, packed_gradient);
     }
 
@@ -1101,32 +1727,101 @@ private:
         const int d_model = config_.d_model;
         ensure_qkv_device_buffers();
         upload_qkv_weights_if_needed();
-        cpt::linalg::copy_host_to_device(d_grad_q_.data(), grad_q.data(), grad_q.size() * sizeof(float));
-        cpt::linalg::copy_host_to_device(d_grad_k_.data(), grad_k.data(), grad_k.size() * sizeof(float));
-        cpt::linalg::copy_host_to_device(d_grad_v_.data(), grad_v.data(), grad_v.size() * sizeof(float));
 
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_input_cache_.data(), d_grad_q_.data(), d_grad_wq_row_.data(), d_model, d_model, batch_tokens);
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_input_cache_.data(), d_grad_k_.data(), d_grad_wk_row_.data(), d_model, d_model, batch_tokens);
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_input_cache_.data(), d_grad_v_.data(), d_grad_wv_row_.data(), d_model, d_model, batch_tokens);
+        float* grad_q_device = nullptr;
+        float* grad_k_device = nullptr;
+        float* grad_v_device = nullptr;
+        float* grad_wq_device = nullptr;
+        float* grad_wk_device = nullptr;
+        float* grad_wv_device = nullptr;
+        float* grad_input_device = nullptr;
+        float* grad_input_scratch_device = nullptr;
+        cpt::linalg::WorkspaceArena* arena = active_workspace();
+        if (arena != nullptr) {
+            constexpr size_t kWorkspaceAlignment = 256;
+            const size_t activation_size = static_cast<size_t>(batch_tokens) * d_model;
+            const size_t weight_size = static_cast<size_t>(d_model) * d_model;
+            size_t scratch_bytes = 0;
+            const std::vector<size_t> offsets = build_float_workspace_offsets(
+                {
+                    activation_size,
+                    activation_size,
+                    activation_size,
+                    weight_size,
+                    weight_size,
+                    weight_size,
+                    activation_size,
+                    activation_size,
+                },
+                kWorkspaceAlignment,
+                scratch_bytes);
+            cpt::linalg::Workspace scratch = arena->allocate(scratch_bytes, kWorkspaceAlignment);
+            grad_q_device = workspace_float_at(scratch, offsets[0]);
+            grad_k_device = workspace_float_at(scratch, offsets[1]);
+            grad_v_device = workspace_float_at(scratch, offsets[2]);
+            grad_wq_device = workspace_float_at(scratch, offsets[3]);
+            grad_wk_device = workspace_float_at(scratch, offsets[4]);
+            grad_wv_device = workspace_float_at(scratch, offsets[5]);
+            grad_input_device = workspace_float_at(scratch, offsets[6]);
+            grad_input_scratch_device = workspace_float_at(scratch, offsets[7]);
+        } else {
+            ensure_persistent_qkv_backward_scratch();
+            grad_q_device = d_grad_q_.data();
+            grad_k_device = d_grad_k_.data();
+            grad_v_device = d_grad_v_.data();
+            grad_wq_device = d_grad_wq_row_.data();
+            grad_wk_device = d_grad_wk_row_.data();
+            grad_wv_device = d_grad_wv_row_.data();
+            grad_input_device = d_grad_input_qkv_.data();
+            grad_input_scratch_device = d_grad_input_scratch_.data();
+        }
 
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_q_.data(), d_wq_row_.data(), d_grad_input_qkv_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_k_.data(), d_wk_row_.data(), d_grad_input_scratch_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::add_inplace_device(d_grad_input_qkv_.data(), d_grad_input_scratch_.data(), static_cast<int>(grad_input.size()));
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_v_.data(), d_wv_row_.data(), d_grad_input_scratch_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::add_inplace_device(d_grad_input_qkv_.data(), d_grad_input_scratch_.data(), static_cast<int>(grad_input.size()));
+        cpt::linalg::copy_host_to_device(grad_q_device, grad_q.data(), grad_q.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(grad_k_device, grad_k.data(), grad_k.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(grad_v_device, grad_v.data(), grad_v.size() * sizeof(float));
 
-        copy_and_unpack_qkv_gradient(d_grad_wq_row_, grad_wq);
-        copy_and_unpack_qkv_gradient(d_grad_wk_row_, grad_wk);
-        copy_and_unpack_qkv_gradient(d_grad_wv_row_, grad_wv);
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_input_cache_.data(), grad_q_device, grad_wq_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_input_cache_.data(), grad_k_device, grad_wk_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_input_cache_.data(), grad_v_device, grad_wv_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_q_device, d_wq_row_.data(), grad_input_device, batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_k_device, d_wk_row_.data(), grad_input_scratch_device, batch_tokens, d_model, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_input_cache_.data(), grad_q_device, grad_wq_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_input_cache_.data(), grad_k_device, grad_wk_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_input_cache_.data(), grad_v_device, grad_wv_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_q_device, d_wq_row_.data(), grad_input_device, batch_tokens, d_model, d_model);
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_k_device, d_wk_row_.data(), grad_input_scratch_device, batch_tokens, d_model, d_model);
+        }
+        cpt::linalg::add_inplace_device(grad_input_device, grad_input_scratch_device, static_cast<int>(grad_input.size()));
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_v_device, d_wv_row_.data(), grad_input_scratch_device, batch_tokens, d_model, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_v_device, d_wv_row_.data(), grad_input_scratch_device, batch_tokens, d_model, d_model);
+        }
+        cpt::linalg::add_inplace_device(grad_input_device, grad_input_scratch_device, static_cast<int>(grad_input.size()));
+
+        copy_and_unpack_qkv_gradient(grad_wq_device, grad_wq);
+        copy_and_unpack_qkv_gradient(grad_wk_device, grad_wk);
+        copy_and_unpack_qkv_gradient(grad_wv_device, grad_wv);
         qkv_grad_input_scratch_.resize(grad_input.size());
         cpt::linalg::copy_device_to_host(
-            qkv_grad_input_scratch_.data(), d_grad_input_qkv_.data(), qkv_grad_input_scratch_.size() * sizeof(float));
+            qkv_grad_input_scratch_.data(), grad_input_device, qkv_grad_input_scratch_.size() * sizeof(float));
         for (size_t i = 0; i < grad_input.size(); ++i) {
             grad_input[i] += qkv_grad_input_scratch_[i];
         }
@@ -1137,6 +1832,10 @@ private:
         d_attn_concat_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
         d_wo_.resize(wo_.size());
         d_attn_linear_out_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
+    }
+
+    void ensure_persistent_attention_output_backward_scratch() {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
         d_grad_attn_residual_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
         d_grad_attn_concat_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
         d_grad_wo_.resize(wo_.size());
@@ -1169,10 +1868,19 @@ private:
         ensure_attention_output_device_buffers();
         upload_attention_output_weights_if_needed();
         cpt::linalg::copy_host_to_device(d_attn_concat_.data(), attn_concat_.data(), attn_concat_.size() * sizeof(float));
-        cpt::linalg::matmul_device(
-            d_attn_concat_.data(), d_wo_.data(), d_attn_linear_out_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::copy_device_to_host(
-            attn_linear_out_.data(), d_attn_linear_out_.data(), attn_linear_out_.size() * sizeof(float));
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_device_on_stream(
+                *stream, d_attn_concat_.data(), d_wo_.data(), d_attn_linear_out_.data(), batch_tokens, d_model, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_device(
+                d_attn_concat_.data(), d_wo_.data(), d_attn_linear_out_.data(), batch_tokens, d_model, d_model);
+        }
+        if (!can_compute_attention_residual_on_device()) {
+            cpt::linalg::copy_device_to_host(
+                attn_linear_out_.data(), d_attn_linear_out_.data(), attn_linear_out_.size() * sizeof(float));
+        }
     }
 
     void backward_attention_output_cpu(
@@ -1203,15 +1911,47 @@ private:
         const int d_model = config_.d_model;
         ensure_attention_output_device_buffers();
         upload_attention_output_weights_if_needed();
-        cpt::linalg::copy_host_to_device(
-            d_grad_attn_residual_.data(), grad_attn_residual.data(), grad_attn_residual.size() * sizeof(float));
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_attn_concat_.data(), d_grad_attn_residual_.data(), d_grad_wo_.data(), d_model, d_model, batch_tokens);
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_attn_residual_.data(), d_wo_.data(), d_grad_attn_concat_.data(), batch_tokens, d_model, d_model);
-        cpt::linalg::copy_device_to_host(grad_wo.data(), d_grad_wo_.data(), grad_wo.size() * sizeof(float));
-        cpt::linalg::copy_device_to_host(
-            grad_attn_concat.data(), d_grad_attn_concat_.data(), grad_attn_concat.size() * sizeof(float));
+
+        float* grad_attn_residual_device = nullptr;
+        float* grad_attn_concat_device = nullptr;
+        float* grad_wo_device = nullptr;
+        cpt::linalg::WorkspaceArena* arena = active_workspace();
+        if (arena != nullptr) {
+            constexpr size_t kWorkspaceAlignment = 256;
+            const size_t activation_size = static_cast<size_t>(batch_tokens) * d_model;
+            const size_t weight_size = wo_.size();
+            size_t scratch_bytes = 0;
+            const std::vector<size_t> offsets = build_float_workspace_offsets(
+                {activation_size, activation_size, weight_size},
+                kWorkspaceAlignment,
+                scratch_bytes);
+            cpt::linalg::Workspace scratch = arena->allocate(scratch_bytes, kWorkspaceAlignment);
+            grad_attn_residual_device = workspace_float_at(scratch, offsets[0]);
+            grad_attn_concat_device = workspace_float_at(scratch, offsets[1]);
+            grad_wo_device = workspace_float_at(scratch, offsets[2]);
+        } else {
+            ensure_persistent_attention_output_backward_scratch();
+            grad_attn_residual_device = d_grad_attn_residual_.data();
+            grad_attn_concat_device = d_grad_attn_concat_.data();
+            grad_wo_device = d_grad_wo_.data();
+        }
+
+        cpt::linalg::copy_host_to_device(grad_attn_residual_device, grad_attn_residual.data(), grad_attn_residual.size() * sizeof(float));
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_attn_concat_.data(), grad_attn_residual_device, grad_wo_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_attn_residual_device, d_wo_.data(), grad_attn_concat_device, batch_tokens, d_model, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_attn_concat_.data(), grad_attn_residual_device, grad_wo_device, d_model, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_attn_residual_device, d_wo_.data(), grad_attn_concat_device, batch_tokens, d_model, d_model);
+        }
+        cpt::linalg::copy_device_to_host(grad_wo.data(), grad_wo_device, grad_wo.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_attn_concat.data(), grad_attn_concat_device, grad_attn_concat.size() * sizeof(float));
     }
 
     void ensure_ffn_device_buffers() {
@@ -1224,6 +1964,10 @@ private:
         d_ffn_pre_.resize(static_cast<size_t>(batch_tokens) * config_.d_ff);
         d_ffn_act_.resize(static_cast<size_t>(batch_tokens) * config_.d_ff);
         d_ffn_out_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
+    }
+
+    void ensure_persistent_ffn_backward_scratch() {
+        const int batch_tokens = config_.batch_size * config_.seq_len;
         d_grad_ffn_out_.resize(static_cast<size_t>(batch_tokens) * config_.d_model);
         d_grad_ffn_act_.resize(static_cast<size_t>(batch_tokens) * config_.d_ff);
         d_grad_ffn_pre_.resize(static_cast<size_t>(batch_tokens) * config_.d_ff);
@@ -1282,20 +2026,37 @@ private:
         ensure_ffn_device_buffers();
         upload_ffn_weights_if_needed();
 
-        cpt::linalg::copy_host_to_device(d_ln1_output_.data(), ln1_output_.data(), ln1_output_.size() * sizeof(float));
-        cpt::linalg::matmul_device(d_ln1_output_.data(), d_ffn_w1_.data(), d_ffn_pre_.data(), batch_tokens, d_ff, d_model);
+        if (!use_cuda_layernorm()) {
+            cpt::linalg::copy_host_to_device(d_ln1_output_.data(), ln1_output_.data(), ln1_output_.size() * sizeof(float));
+        }
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_device_on_stream(
+                *stream, d_ln1_output_.data(), d_ffn_w1_.data(), d_ffn_pre_.data(), batch_tokens, d_ff, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_device(d_ln1_output_.data(), d_ffn_w1_.data(), d_ffn_pre_.data(), batch_tokens, d_ff, d_model);
+        }
         if (config_.architecture.use_bias) {
             cpt::linalg::add_bias_inplace_device(d_ffn_pre_.data(), d_ffn_b1_.data(), batch_tokens, d_ff);
         }
         cpt::linalg::gelu_forward_device(d_ffn_pre_.data(), d_ffn_act_.data(), static_cast<int>(ffn_pre_.size()));
-        cpt::linalg::matmul_device(d_ffn_act_.data(), d_ffn_w2_.data(), d_ffn_out_.data(), batch_tokens, d_model, d_ff);
+        if (stream != nullptr) {
+            cpt::linalg::matmul_device_on_stream(
+                *stream, d_ffn_act_.data(), d_ffn_w2_.data(), d_ffn_out_.data(), batch_tokens, d_model, d_ff);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_device(d_ffn_act_.data(), d_ffn_w2_.data(), d_ffn_out_.data(), batch_tokens, d_model, d_ff);
+        }
         if (config_.architecture.use_bias) {
             cpt::linalg::add_bias_inplace_device(d_ffn_out_.data(), d_ffn_b2_.data(), batch_tokens, d_model);
         }
 
         cpt::linalg::copy_device_to_host(ffn_pre_.data(), d_ffn_pre_.data(), ffn_pre_.size() * sizeof(float));
         cpt::linalg::copy_device_to_host(ffn_act_.data(), d_ffn_act_.data(), ffn_act_.size() * sizeof(float));
-        cpt::linalg::copy_device_to_host(ffn_out_.data(), d_ffn_out_.data(), ffn_out_.size() * sizeof(float));
+        if (!can_compute_final_residual_on_device()) {
+            cpt::linalg::copy_device_to_host(ffn_out_.data(), d_ffn_out_.data(), ffn_out_.size() * sizeof(float));
+        }
     }
 
     void backward_ffn_cpu(
@@ -1367,33 +2128,101 @@ private:
         ensure_ffn_device_buffers();
         upload_ffn_weights_if_needed();
 
-        cpt::linalg::copy_host_to_device(d_grad_ffn_out_.data(), grad_ffn_out.data(), grad_ffn_out.size() * sizeof(float));
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_ffn_act_.data(), d_grad_ffn_out_.data(), d_grad_ffn_w2_.data(), d_ff, d_model, batch_tokens);
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_ffn_out_.data(), d_ffn_w2_.data(), d_grad_ffn_act_.data(), batch_tokens, d_ff, d_model);
-        cpt::linalg::gelu_backward_device(
-            d_ffn_pre_.data(), d_grad_ffn_act_.data(), d_grad_ffn_pre_.data(), static_cast<int>(ffn_pre_.size()));
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_ln1_output_.data(), d_grad_ffn_pre_.data(), d_grad_ffn_w1_.data(), d_model, d_ff, batch_tokens);
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_ffn_pre_.data(), d_ffn_w1_.data(), d_grad_ln1_output_.data(), batch_tokens, d_model, d_ff);
-
-        if (config_.architecture.use_bias) {
-            cpt::linalg::reduce_columns_device(d_grad_ffn_pre_.data(), d_grad_ffn_b1_.data(), batch_tokens, d_ff);
-            cpt::linalg::reduce_columns_device(d_grad_ffn_out_.data(), d_grad_ffn_b2_.data(), batch_tokens, d_model);
+        float* grad_ffn_out_device = nullptr;
+        float* grad_ffn_act_device = nullptr;
+        float* grad_ffn_pre_device = nullptr;
+        float* grad_ffn_w1_device = nullptr;
+        float* grad_ffn_w2_device = nullptr;
+        float* grad_ffn_b1_device = nullptr;
+        float* grad_ffn_b2_device = nullptr;
+        cpt::linalg::WorkspaceArena* arena = active_workspace();
+        if (arena != nullptr) {
+            constexpr size_t kWorkspaceAlignment = 256;
+            const size_t activation_size = static_cast<size_t>(batch_tokens) * d_model;
+            const size_t ffn_activation_size = static_cast<size_t>(batch_tokens) * d_ff;
+            std::vector<size_t> scratch_sizes = {
+                activation_size,
+                ffn_activation_size,
+                ffn_activation_size,
+                ffn_w1_.size(),
+                ffn_w2_.size(),
+            };
+            if (config_.architecture.use_bias) {
+                scratch_sizes.push_back(ffn_b1_.size());
+                scratch_sizes.push_back(ffn_b2_.size());
+            }
+            size_t scratch_bytes = 0;
+            const std::vector<size_t> offsets =
+                build_float_workspace_offsets(scratch_sizes, kWorkspaceAlignment, scratch_bytes);
+            cpt::linalg::Workspace scratch = arena->allocate(scratch_bytes, kWorkspaceAlignment);
+            grad_ffn_out_device = workspace_float_at(scratch, offsets[0]);
+            grad_ffn_act_device = workspace_float_at(scratch, offsets[1]);
+            grad_ffn_pre_device = workspace_float_at(scratch, offsets[2]);
+            grad_ffn_w1_device = workspace_float_at(scratch, offsets[3]);
+            grad_ffn_w2_device = workspace_float_at(scratch, offsets[4]);
+            if (config_.architecture.use_bias) {
+                grad_ffn_b1_device = workspace_float_at(scratch, offsets[5]);
+                grad_ffn_b2_device = workspace_float_at(scratch, offsets[6]);
+            }
+            d_grad_ln1_output_.resize(activation_size);
+        } else {
+            ensure_persistent_ffn_backward_scratch();
+            grad_ffn_out_device = d_grad_ffn_out_.data();
+            grad_ffn_act_device = d_grad_ffn_act_.data();
+            grad_ffn_pre_device = d_grad_ffn_pre_.data();
+            grad_ffn_w1_device = d_grad_ffn_w1_.data();
+            grad_ffn_w2_device = d_grad_ffn_w2_.data();
+            grad_ffn_b1_device = d_grad_ffn_b1_.data();
+            grad_ffn_b2_device = d_grad_ffn_b2_.data();
         }
 
-        cpt::linalg::copy_device_to_host(grad_w1.data(), d_grad_ffn_w1_.data(), grad_w1.size() * sizeof(float));
-        cpt::linalg::copy_device_to_host(grad_w2.data(), d_grad_ffn_w2_.data(), grad_w2.size() * sizeof(float));
-        cpt::linalg::copy_device_to_host(grad_ln1_output.data(), d_grad_ln1_output_.data(), grad_ln1_output.size() * sizeof(float));
+        cpt::linalg::copy_host_to_device(grad_ffn_out_device, grad_ffn_out.data(), grad_ffn_out.size() * sizeof(float));
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_ffn_act_.data(), grad_ffn_out_device, grad_ffn_w2_device, d_ff, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_ffn_out_device, d_ffn_w2_.data(), grad_ffn_act_device, batch_tokens, d_ff, d_model);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_ffn_act_.data(), grad_ffn_out_device, grad_ffn_w2_device, d_ff, d_model, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_ffn_out_device, d_ffn_w2_.data(), grad_ffn_act_device, batch_tokens, d_ff, d_model);
+        }
+        cpt::linalg::gelu_backward_device(
+            d_ffn_pre_.data(), grad_ffn_act_device, grad_ffn_pre_device, static_cast<int>(ffn_pre_.size()));
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_ln1_output_.data(), grad_ffn_pre_device, grad_ffn_w1_device, d_model, d_ff, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, grad_ffn_pre_device, d_ffn_w1_.data(), d_grad_ln1_output_.data(), batch_tokens, d_model, d_ff);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_ln1_output_.data(), grad_ffn_pre_device, grad_ffn_w1_device, d_model, d_ff, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device(
+                grad_ffn_pre_device, d_ffn_w1_.data(), d_grad_ln1_output_.data(), batch_tokens, d_model, d_ff);
+        }
+
         if (config_.architecture.use_bias) {
-            cpt::linalg::copy_device_to_host(grad_b1.data(), d_grad_ffn_b1_.data(), grad_b1.size() * sizeof(float));
-            cpt::linalg::copy_device_to_host(grad_b2.data(), d_grad_ffn_b2_.data(), grad_b2.size() * sizeof(float));
+            cpt::linalg::reduce_columns_device(grad_ffn_pre_device, grad_ffn_b1_device, batch_tokens, d_ff);
+            cpt::linalg::reduce_columns_device(grad_ffn_out_device, grad_ffn_b2_device, batch_tokens, d_model);
+        }
+
+        cpt::linalg::copy_device_to_host(grad_w1.data(), grad_ffn_w1_device, grad_w1.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_w2.data(), grad_ffn_w2_device, grad_w2.size() * sizeof(float));
+        if (!use_cuda_layernorm()) {
+            cpt::linalg::copy_device_to_host(grad_ln1_output.data(), d_grad_ln1_output_.data(), grad_ln1_output.size() * sizeof(float));
+        }
+        if (config_.architecture.use_bias) {
+            cpt::linalg::copy_device_to_host(grad_b1.data(), grad_ffn_b1_device, grad_b1.size() * sizeof(float));
+            cpt::linalg::copy_device_to_host(grad_b2.data(), grad_ffn_b2_device, grad_b2.size() * sizeof(float));
         }
     }
 
     const TransformerConfig& config_;
+    cpt::linalg::LinalgRuntime* linalg_runtime_ = nullptr;
 
     std::vector<float> wq_;
     std::vector<float> wk_;
@@ -1470,6 +2299,24 @@ private:
     cpt::linalg::DeviceBuffer d_grad_attn_residual_;
     cpt::linalg::DeviceBuffer d_grad_attn_concat_;
     cpt::linalg::DeviceBuffer d_grad_wo_;
+    cpt::linalg::DeviceBuffer d_ln1_input_norm_;
+    cpt::linalg::DeviceBuffer d_ln1_scale_;
+    cpt::linalg::DeviceBuffer d_ln1_bias_;
+    cpt::linalg::DeviceBuffer d_ln1_xhat_;
+    cpt::linalg::DeviceBuffer d_ln1_inv_std_;
+    cpt::linalg::DeviceBuffer d_grad_ln1_input_norm_;
+    cpt::linalg::DeviceBuffer d_grad_ln1_scale_;
+    cpt::linalg::DeviceBuffer d_grad_ln1_bias_;
+    cpt::linalg::DeviceBuffer d_ln2_input_norm_;
+    cpt::linalg::DeviceBuffer d_ln2_output_;
+    cpt::linalg::DeviceBuffer d_ln2_scale_;
+    cpt::linalg::DeviceBuffer d_ln2_bias_;
+    cpt::linalg::DeviceBuffer d_ln2_xhat_;
+    cpt::linalg::DeviceBuffer d_ln2_inv_std_;
+    cpt::linalg::DeviceBuffer d_grad_ln2_output_norm_;
+    cpt::linalg::DeviceBuffer d_grad_ln2_input_norm_;
+    cpt::linalg::DeviceBuffer d_grad_ln2_scale_;
+    cpt::linalg::DeviceBuffer d_grad_ln2_bias_;
     cpt::linalg::DeviceBuffer d_ln1_output_;
     cpt::linalg::DeviceBuffer d_ffn_w1_;
     cpt::linalg::DeviceBuffer d_ffn_b1_;
@@ -1486,9 +2333,11 @@ private:
     cpt::linalg::DeviceBuffer d_grad_ffn_b1_;
     cpt::linalg::DeviceBuffer d_grad_ffn_w2_;
     cpt::linalg::DeviceBuffer d_grad_ffn_b2_;
+    AdamWDeviceUpdater optimizer_;
     bool qkv_device_weights_dirty_ = true;
     bool attention_output_device_weights_dirty_ = true;
     bool ffn_device_weights_dirty_ = true;
+    bool layernorm_device_weights_dirty_ = true;
 
     std::vector<float> input_cache_;
     std::vector<float> q_;
@@ -1515,8 +2364,9 @@ private:
 
 class LinearOutputHeadRuntime final : public IOutputHeadRuntime {
 public:
-    explicit LinearOutputHeadRuntime(const TransformerConfig& config)
+    explicit LinearOutputHeadRuntime(const TransformerConfig& config, cpt::linalg::LinalgRuntime* linalg_runtime)
         : config_(config),
+          linalg_runtime_(linalg_runtime),
           final_linear_(static_cast<size_t>(config.d_model) * config.vocab_size, 0.0f),
           grad_weight_(final_linear_.size(), 0.0f),
           final_linear_m_(final_linear_.size(), 0.0f),
@@ -1585,9 +2435,8 @@ public:
     }
 
     void apply_gradients(float learning_rate, int64_t step) override {
-        adamw_update(
-            final_linear_, final_linear_m_, final_linear_v_, grad_weight_, learning_rate,
-            config_.adam_beta1, config_.adam_beta2, config_.adam_epsilon, config_.weight_decay, step, true, "output_head.weight");
+        adamw_update_parameter(
+            config_, optimizer_, final_linear_, final_linear_m_, final_linear_v_, grad_weight_, learning_rate, step, true, "output_head.weight");
         device_weight_dirty_ = true;
     }
 
@@ -1619,10 +2468,21 @@ private:
         d_weight_.resize(final_linear_.size());
         d_logits_.resize(logits_size);
         d_grad_output_.resize(logits_size);
-        d_grad_weight_.resize(final_linear_.size());
-        d_grad_hidden_.resize(hidden_size);
         d_target_ids_.resize(static_cast<size_t>(batch_tokens));
         d_losses_.resize(static_cast<size_t>(batch_tokens));
+    }
+
+    cpt::linalg::WorkspaceArena* active_workspace() const {
+        return active_workspace_for(config_, linalg_runtime_);
+    }
+
+    const cpt::linalg::Stream* active_stream() const {
+        return active_stream_for(config_, linalg_runtime_);
+    }
+
+    void ensure_persistent_backward_scratch(size_t hidden_size) {
+        d_grad_weight_.resize(final_linear_.size());
+        d_grad_hidden_.resize(hidden_size);
     }
 
     void upload_output_weights_if_needed() {
@@ -1739,15 +2599,45 @@ private:
         ensure_device_buffers();
         upload_output_weights_if_needed();
 
-        cpt::linalg::matmul_transpose_lhs_device(
-            d_hidden_.data(), d_grad_output_.data(), d_grad_weight_.data(), d_model, vocab_size, batch_tokens);
-        cpt::linalg::matmul_transpose_rhs_device(
-            d_grad_output_.data(), d_weight_.data(), d_grad_hidden_.data(), batch_tokens, d_model, vocab_size);
+        float* grad_weight_device = nullptr;
+        float* grad_hidden_device = nullptr;
+        cpt::linalg::WorkspaceArena* arena = active_workspace();
+        if (arena != nullptr) {
+            constexpr size_t kWorkspaceAlignment = 256;
+            const size_t grad_weight_bytes = final_linear_.size() * sizeof(float);
+            const size_t grad_hidden_offset = align_workspace_offset(grad_weight_bytes, kWorkspaceAlignment);
+            const size_t grad_hidden_bytes = hidden_size * sizeof(float);
+            if (grad_hidden_offset > std::numeric_limits<size_t>::max() - grad_hidden_bytes) {
+                throw std::runtime_error("Output head workspace request overflow.");
+            }
+            cpt::linalg::Workspace scratch = arena->allocate(grad_hidden_offset + grad_hidden_bytes, kWorkspaceAlignment);
+            char* scratch_bytes = static_cast<char*>(scratch.data);
+            grad_weight_device = reinterpret_cast<float*>(scratch_bytes);
+            grad_hidden_device = reinterpret_cast<float*>(scratch_bytes + grad_hidden_offset);
+        } else {
+            ensure_persistent_backward_scratch(hidden_size);
+            grad_weight_device = d_grad_weight_.data();
+            grad_hidden_device = d_grad_hidden_.data();
+        }
+
+        const cpt::linalg::Stream* stream = active_stream();
+        if (stream != nullptr) {
+            cpt::linalg::matmul_transpose_lhs_device_on_stream(
+                *stream, d_hidden_.data(), d_grad_output_.data(), grad_weight_device, d_model, vocab_size, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device_on_stream(
+                *stream, d_grad_output_.data(), d_weight_.data(), grad_hidden_device, batch_tokens, d_model, vocab_size);
+            cpt::linalg::synchronize_stream(*stream);
+        } else {
+            cpt::linalg::matmul_transpose_lhs_device(
+                d_hidden_.data(), d_grad_output_.data(), grad_weight_device, d_model, vocab_size, batch_tokens);
+            cpt::linalg::matmul_transpose_rhs_device(
+                d_grad_output_.data(), d_weight_.data(), grad_hidden_device, batch_tokens, d_model, vocab_size);
+        }
 
         grad_weight_scratch_.resize(final_linear_.size());
         grad_hidden.resize(hidden_size);
-        cpt::linalg::copy_device_to_host(grad_weight_scratch_.data(), d_grad_weight_.data(), final_linear_.size() * sizeof(float));
-        cpt::linalg::copy_device_to_host(grad_hidden.data(), d_grad_hidden_.data(), hidden_size * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_weight_scratch_.data(), grad_weight_device, final_linear_.size() * sizeof(float));
+        cpt::linalg::copy_device_to_host(grad_hidden.data(), grad_hidden_device, hidden_size * sizeof(float));
 
         add_in_place(grad_weight_, grad_weight_scratch_);
     }
@@ -1764,6 +2654,7 @@ private:
     }
 
     const TransformerConfig& config_;
+    cpt::linalg::LinalgRuntime* linalg_runtime_ = nullptr;
     std::vector<float> final_linear_;
     std::vector<float> grad_weight_;
     std::vector<float> final_linear_m_;
@@ -1779,17 +2670,19 @@ private:
     cpt::linalg::IntDeviceBuffer d_target_ids_;
     cpt::linalg::DeviceBuffer d_losses_;
     std::vector<float> loss_scratch_;
+    AdamWDeviceUpdater optimizer_;
     bool device_weight_dirty_ = true;
 };
 
 class DecoderOnlyModelRuntime final : public IModelRuntime {
 public:
-    explicit DecoderOnlyModelRuntime(const TransformerConfig& config)
+    explicit DecoderOnlyModelRuntime(const TransformerConfig& config, cpt::linalg::LinalgRuntime* linalg_runtime)
         : config_(config),
+          linalg_runtime_(linalg_runtime),
           embedding_(std::make_unique<LearnedEmbeddingRuntime>(config_)),
-          output_head_(std::make_unique<LinearOutputHeadRuntime>(config_)) {
+          output_head_(std::make_unique<LinearOutputHeadRuntime>(config_, linalg_runtime_)) {
         for (int layer = 0; layer < config_.n_layers; ++layer) {
-            blocks_.push_back(std::make_unique<DecoderBlockRuntime>(config_));
+            blocks_.push_back(std::make_unique<DecoderBlockRuntime>(config_, linalg_runtime_));
         }
     }
 
@@ -1924,6 +2817,7 @@ public:
     }
 
     float eval_loss(const std::vector<int>& input_ids, const std::vector<int>& target_ids) override {
+        reset_linalg_workspaces();
         embedding_->encode(input_ids, hidden_a_);
 
         std::vector<float>* current_hidden = &hidden_a_;
@@ -1942,6 +2836,32 @@ public:
         float loss = 0.0f;
         compute_loss_and_gradient(logits_, target_ids, loss, grad_logits_);
         return loss;
+    }
+
+    void next_token_logits(const std::vector<int>& input_ids, int position, std::vector<float>& logits) override {
+        reset_linalg_workspaces();
+        const int batch_tokens = config_.batch_size * config_.seq_len;
+        if (input_ids.size() < static_cast<size_t>(batch_tokens)) {
+            throw std::runtime_error("Generation input is smaller than the configured batch shape.");
+        }
+        if (position < 0 || position >= config_.seq_len) {
+            throw std::runtime_error("Generation position is outside the configured sequence length.");
+        }
+
+        embedding_->encode(input_ids, hidden_a_);
+
+        std::vector<float>* current_hidden = &hidden_a_;
+        std::vector<float>* next_hidden = &hidden_b_;
+        for (auto& block : blocks_) {
+            block->forward(*current_hidden, *next_hidden);
+            std::swap(current_hidden, next_hidden);
+        }
+
+        output_head_->project(*current_hidden, logits_);
+        const int vocab_size = config_.vocab_size;
+        const size_t source_offset = static_cast<size_t>(position) * vocab_size;
+        logits.assign(logits_.begin() + source_offset, logits_.begin() + source_offset + vocab_size);
+        require_finite_vector(logits, "generation_logits");
     }
 
     float current_learning_rate() const override {
@@ -1965,6 +2885,7 @@ public:
     }
 
     float train_step(const std::vector<int>& input_ids, const std::vector<int>& target_ids) override {
+        reset_linalg_workspaces();
         if (accumulation_step_ == 0) {
             zero_component_gradients();
         }
@@ -2005,6 +2926,7 @@ public:
             if (config_.gradient_accumulation_steps > 1) {
                 scale_gradients(grads, 1.0f / static_cast<float>(config_.gradient_accumulation_steps));
             }
+            average_gradients_distributed(config_, optimizer_step_ + 1, grads);
             clip_gradients_by_global_norm(grads, config_.max_grad_norm);
 
             ++optimizer_step_;
@@ -2023,6 +2945,12 @@ public:
     }
 
 private:
+    void reset_linalg_workspaces() {
+        if (linalg_runtime_ != nullptr) {
+            linalg_runtime_->reset_workspaces();
+        }
+    }
+
     void zero_component_gradients() {
         embedding_->zero_gradients();
         for (auto& block : blocks_) {
@@ -2090,6 +3018,7 @@ private:
     }
 
     const TransformerConfig config_;
+    cpt::linalg::LinalgRuntime* linalg_runtime_ = nullptr;
     std::unique_ptr<IEmbeddingRuntime> embedding_;
     std::vector<std::unique_ptr<IBlockRuntime>> blocks_;
     std::unique_ptr<IOutputHeadRuntime> output_head_;
@@ -2106,6 +3035,90 @@ private:
 
 } // namespace
 
-std::unique_ptr<IModelRuntime> create_model_runtime(const TransformerConfig& config) {
-    return std::make_unique<DecoderOnlyModelRuntime>(config);
+TransformerConfig load_transformer_config_from_checkpoint(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("Failed to open checkpoint for reading: " + path);
+    }
+
+    std::uint32_t magic = 0;
+    std::uint32_t version = 0;
+    read_binary(in, magic);
+    read_binary(in, version);
+    if (magic != kCheckpointMagic || version != kCheckpointVersion) {
+        throw std::runtime_error("Unsupported checkpoint format: " + path);
+    }
+
+    int32_t vocab_size = 0;
+    int32_t d_model = 0;
+    int32_t d_ff = 0;
+    int32_t n_heads = 0;
+    int32_t seq_len = 0;
+    int32_t n_layers = 0;
+    int32_t batch_size = 0;
+    float learning_rate = 0.0f;
+    float adam_beta1 = 0.0f;
+    float adam_beta2 = 0.0f;
+    float adam_epsilon = 0.0f;
+    float weight_decay = 0.0f;
+    float max_grad_norm = 0.0f;
+    int32_t gradient_accumulation_steps = 0;
+    int32_t lr_schedule = 0;
+    int32_t warmup_steps = 0;
+    int32_t lr_decay_steps = 0;
+    float min_learning_rate = 0.0f;
+    int64_t optimizer_step = 0;
+
+    read_binary(in, vocab_size);
+    read_binary(in, d_model);
+    read_binary(in, d_ff);
+    read_binary(in, n_heads);
+    read_binary(in, seq_len);
+    read_binary(in, n_layers);
+    read_binary(in, batch_size);
+    read_binary(in, learning_rate);
+    read_binary(in, adam_beta1);
+    read_binary(in, adam_beta2);
+    read_binary(in, adam_epsilon);
+    read_binary(in, weight_decay);
+    read_binary(in, max_grad_norm);
+    read_binary(in, gradient_accumulation_steps);
+    read_binary(in, lr_schedule);
+    read_binary(in, warmup_steps);
+    read_binary(in, lr_decay_steps);
+    read_binary(in, min_learning_rate);
+    read_binary(in, optimizer_step);
+    require_stream_ok(in, path);
+
+    if (lr_schedule < 0 || lr_schedule > static_cast<int32_t>(LearningRateSchedule::WarmupCosine)) {
+        throw std::runtime_error("Checkpoint contains an unsupported learning-rate schedule: " + path);
+    }
+
+    TransformerConfig config;
+    config.architecture = make_gpt_style_architecture();
+    config.vocab_size = vocab_size;
+    config.d_model = d_model;
+    config.d_ff = d_ff;
+    config.n_heads = n_heads;
+    config.seq_len = seq_len;
+    config.n_layers = n_layers;
+    config.batch_size = batch_size;
+    config.learning_rate = learning_rate;
+    config.adam_beta1 = adam_beta1;
+    config.adam_beta2 = adam_beta2;
+    config.adam_epsilon = adam_epsilon;
+    config.weight_decay = weight_decay;
+    config.max_grad_norm = max_grad_norm;
+    config.gradient_accumulation_steps = gradient_accumulation_steps;
+    config.lr_schedule = static_cast<LearningRateSchedule>(lr_schedule);
+    config.warmup_steps = warmup_steps;
+    config.lr_decay_steps = lr_decay_steps;
+    config.min_learning_rate = min_learning_rate;
+    return config;
+}
+
+std::unique_ptr<IModelRuntime> create_model_runtime(
+    const TransformerConfig& config,
+    cpt::linalg::LinalgRuntime* linalg_runtime) {
+    return std::make_unique<DecoderOnlyModelRuntime>(config, linalg_runtime);
 }

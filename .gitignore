@@ -67,6 +67,7 @@ checkpoints/
 runs/
 wandb/
 *.ckpt
+*.grad
 *.safetensors
 *.pt
 *.pth

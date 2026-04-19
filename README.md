@@ -89,6 +89,29 @@ The metadata file includes the trainer format and vocabulary size so the C++ exe
 .\build\Release\cpt_llm.exe --dataset path\to\corpus.txt --format bytes
 ```
 
+## Create a Tiny LLM
+
+For a complete local loop, use the helper script. It trains a byte-level decoder model, writes a checkpoint, samples from that checkpoint, and stores the logs and generated text in one run directory.
+
+```powershell
+python tools\create_tiny_llm.py --trainer build\Release\cpt_llm.exe --dataset data\tiny_alice.txt --out-dir runs\tiny_alice --steps 200
+```
+
+Outputs:
+
+- `runs\tiny_alice\tiny_llm.ckpt`
+- `runs\tiny_alice\train.log`
+- `runs\tiny_alice\generate.log`
+- `runs\tiny_alice\sample.txt`
+
+For the currently implemented CUDA path:
+
+```powershell
+python tools\create_tiny_llm.py --trainer build\Release\cpt_llm.exe --dataset data\tiny_alice.txt --out-dir runs\tiny_alice_cuda --steps 200 --cuda --linalg-workspace-bytes 16777216
+```
+
+This is still a tiny byte-level model, so it is a creation sanity loop rather than a useful chatbot. Use a larger corpus, longer context, larger hidden sizes, and many more steps for better text.
+
 Examples:
 
 ```powershell
@@ -169,6 +192,38 @@ Example with gradient accumulation:
 .\build\Release\cpt_llm.exe --dataset data\wiki_gpt2.bin.json --steps 2000 --batch-size 2 --grad-accum 8 --learning-rate 3e-4
 ```
 
+## Distributed data parallel
+
+The first distributed path is a hand-rolled, multi-process data-parallel synchronizer behind the `cpt_linalg` collective interface. Start one process per rank with the same model/training arguments, a unique `--data-parallel-rank`, the same `--data-parallel-size`, and a shared `--dist-sync-dir`. Each rank samples a different data stream by default, passes its flattened gradients to the configured collective backend, averages gradients, then applies the same AdamW update.
+
+Two-rank example on one machine:
+
+```powershell
+mkdir tmp_dist_sync
+Start-Process -NoNewWindow .\build\Release\cpt_llm.exe -ArgumentList "--dataset data\tiny_alice.txt --format bytes --steps 10 --seq-len 8 --batch-size 1 --d-model 16 --d-ff 32 --heads 4 --layers 1 --data-parallel-size 2 --data-parallel-rank 0 --collective-backend filesystem --dist-sync-dir tmp_dist_sync --checkpoint-out checkpoints\rank0.ckpt"
+Start-Process -NoNewWindow .\build\Release\cpt_llm.exe -ArgumentList "--dataset data\tiny_alice.txt --format bytes --steps 10 --seq-len 8 --batch-size 1 --d-model 16 --d-ff 32 --heads 4 --layers 1 --data-parallel-size 2 --data-parallel-rank 1 --collective-backend filesystem --dist-sync-dir tmp_dist_sync --checkpoint-out checkpoints\rank1.ckpt"
+```
+
+Use a fresh sync directory for each run. `filesystem` is the only implemented collective backend today; NCCL can now be added at the linalg collective layer without changing trainer gradient plumbing.
+
+`cpt_linalg` now also builds and reports an execution plan with host workers, CUDA-device workers, data-parallel rank workers, built-in plugin descriptors, per-CUDA-device workspace arenas, and one non-blocking CUDA stream per CUDA worker. The model runtime receives the active `LinalgRuntime`, resets arenas at train/eval/generation boundaries, uses the CUDA arena for output-head, FFN, QKV, and attention-output backward scratch, and runs the GEMM-heavy output-head, FFN, QKV, and attention-output CUDA paths through the runtime stream. Use `--linalg-host-workers` to reserve a specific host-worker count, or leave it at `0` for the planner default. Use `--linalg-workspace-bytes` to pre-reserve device workspace memory per CUDA worker.
+
+## Generate from a checkpoint
+
+After training a checkpoint, sample from it with `--generate`. If you omit `--steps`, generation runs without additional training and reads the model shape from the checkpoint header.
+
+Byte-level example:
+
+```powershell
+.\build\Release\cpt_llm.exe --checkpoint-in checkpoints\run1.ckpt --format bytes --generate --prompt "Alice" --max-new-tokens 80 --temperature 0.8 --top-k 40
+```
+
+Packed token-id example when you do not have a tokenizer decoder wired into the C++ executable:
+
+```powershell
+.\build\Release\cpt_llm.exe --checkpoint-in checkpoints\run1.ckpt --format u16 --generate --prompt-ids "464, 3290, 318" --max-new-tokens 40 --temperature 0
+```
+
 See all options with:
 
 ```powershell
@@ -210,21 +265,30 @@ Available architecture controls:
 - `--cuda-attn-output` moves each transformer block's attention output projection `W_o` and its gradients onto CUDA/cuBLAS.
 - `--cuda-qkv` moves each transformer block's Q/K/V projections and projection gradients onto CUDA/cuBLAS while preserving the current per-head checkpoint layout.
 - `--cuda-attention-core` moves the causal attention scores, mask, softmax, value accumulation, and attention backward core onto CUDA while keeping CPU fallback available.
+- `--cuda-layernorm` moves each transformer block's LayerNorm forward/backward and affine parameter gradients onto CUDA while preserving CPU fallback.
+- `--cuda-embeddings` moves token/position embedding gather and repeated-token scatter-add gradients onto CUDA while preserving CPU fallback.
+- `--cuda-optimizer` moves AdamW parameter updates and optimizer-state updates onto CUDA while copying updated host-owned weights back for checkpoints and CPU fallback.
 - `--precision` currently accepts `fp32_pedantic` only; `tf32`, `bf16`, and `fp16` are reserved interfaces for the next precision-policy milestone.
 - `--tensor-parallel-size` and `--device-ids` establish the single-node execution interface. Tensor parallel sizes greater than `1` are intentionally rejected until NCCL-backed collectives land.
+- `--data-parallel-size`, `--data-parallel-rank`, `--collective-backend`, and `--dist-sync-dir` enable distributed gradient averaging across multiple trainer processes.
+- `--linalg-host-workers` controls the host-worker count reserved by the linalg execution planner.
+- `--linalg-workspace-bytes` pre-reserves reusable CUDA workspace memory per planned CUDA worker.
 - Training logs include per-microbatch milliseconds and tokens/second so CUDA changes can be compared with the same command line.
 - `text_ids` still uses the simpler in-memory path for now, since whitespace token files need a different indexing strategy than packed binary tokens.
 - `--split train|val` and `--train-fraction` let you keep a held-out portion of the same corpus file.
 - `--vocab-size` is optional. If omitted, the executable derives the vocabulary size from the dataset or reads it from prep metadata.
 - `tools/prepare_dataset.py` supports either raw bytes or Hugging Face tokenizers, including `gpt2`.
+- `tools/create_tiny_llm.py` runs the smallest complete train-checkpoint-generate loop for a byte-level model.
 - The GPT-style runtime is now split into embedding, block, and output-head components so new architectures can plug in at the runtime layer instead of rewriting `main`.
 - Linear algebra is now isolated behind the `cpt_linalg` sub-project so cuBLAS, CUDA kernels, NCCL, NVLink, and future networked execution can evolve outside the model runtime.
 - The current training path is a reference full-backward implementation in `src/model_runtime.cpp`, intended for correctness and engine bring-up before CUDA backward kernels are added.
 - AdamW optimizer state and trainer checkpoint save/load are implemented for the current reference training path.
 - Learning-rate scheduling now supports constant LR or `warmup_cosine`, and the trainer prints the effective LR each step.
 - Gradient accumulation now supports larger effective batch sizes with `--grad-accum`, and `--steps` now refers to optimizer updates rather than raw microbatches.
+- Data-parallel ranks synchronize after local gradient accumulation and before whole-model gradient clipping.
 - Gradient clipping is now applied once across the whole accumulated model gradient, instead of independently per component.
 - Validation can now save a separate best-loss checkpoint with `--best-checkpoint-out`.
+- Checkpoint-backed generation can sample byte text directly or print generated token ids for externally tokenized corpora.
 - The reference trainer now fails fast on non-finite logits, losses, gradients, and weight updates instead of silently continuing.
 - `--layers` now instantiates multiple decoder blocks in the current runtime instead of acting as unused metadata.
 - The current CUDA model implementation still only supports the GPT-style subset: decoder-only, MHA, LayerNorm, learned absolute positions, GELU, causal training, and bias-enabled FFN blocks.

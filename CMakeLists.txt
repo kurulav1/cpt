@@ -59,3 +59,8 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tiny_training.py ${CMAKE_CURRENT_SOURCE_DIR} ${CPT_LLM_TEST_EXECUTABLE}
 )
 set_tests_properties(tiny_training_test PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+add_test(
+    NAME create_tiny_llm_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_create_tiny_llm.py ${CMAKE_CURRENT_SOURCE_DIR} ${CPT_LLM_TEST_EXECUTABLE}
+)
+set_tests_properties(create_tiny_llm_test PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

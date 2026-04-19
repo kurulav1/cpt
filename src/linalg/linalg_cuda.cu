@@ -94,15 +94,18 @@ void run_cublas_gemm(
     float* out,
     int rows,
     int cols,
-    int reduction) {
+    int reduction,
+    cudaStream_t stream = nullptr) {
     require_valid_matmul_shape(rows, cols, reduction);
     const float alpha = 1.0f;
     const float beta = 0.0f;
+    cublasHandle_t handle = default_cublas_handle();
+    CPT_LINALG_CUBLAS_CHECK(cublasSetStream(handle, stream));
 
     // The public API uses row-major matrices. cuBLAS uses column-major matrices,
     // so every row-major GEMM is issued as the equivalent transposed GEMM.
     CPT_LINALG_CUBLAS_CHECK(cublasSgemm(
-        default_cublas_handle(),
+        handle,
         op_a,
         op_b,
         cols,
@@ -216,6 +219,12 @@ __global__ void scale_kernel(float* data, int count, float scalar) {
     data[idx] *= scalar;
 }
 
+__global__ void add_kernel(const float* lhs, const float* rhs, float* out, int count) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    out[idx] = lhs[idx] + rhs[idx];
+}
+
 __global__ void add_inplace_kernel(float* lhs, const float* rhs, int count) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
@@ -255,6 +264,88 @@ __global__ void reduce_columns_kernel(const float* data, float* sums, int rows, 
     if (tid == 0) {
         sums[col] = scratch[0];
     }
+}
+
+__global__ void embedding_forward_kernel(
+    const int* token_ids,
+    const float* token_embeddings,
+    const float* pos_embeddings,
+    float* output,
+    int batch_tokens,
+    int seq_len,
+    int d_model) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int count = batch_tokens * d_model;
+    if (idx >= count) return;
+
+    const int token_index = idx / d_model;
+    const int dim = idx % d_model;
+    const int pos = token_index % seq_len;
+    const int token_id = token_ids[token_index];
+    output[idx] = token_embeddings[token_id * d_model + dim] + pos_embeddings[pos * d_model + dim];
+}
+
+__global__ void embedding_backward_kernel(
+    const int* token_ids,
+    const float* grad_output,
+    float* grad_token_embeddings,
+    float* grad_pos_embeddings,
+    int batch_tokens,
+    int seq_len,
+    int d_model) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int count = batch_tokens * d_model;
+    if (idx >= count) return;
+
+    const int token_index = idx / d_model;
+    const int dim = idx % d_model;
+    const int pos = token_index % seq_len;
+    const int token_id = token_ids[token_index];
+    const float grad = grad_output[idx];
+    atomicAdd(&grad_token_embeddings[token_id * d_model + dim], grad);
+    atomicAdd(&grad_pos_embeddings[pos * d_model + dim], grad);
+}
+
+__global__ void adamw_update_kernel(
+    float* weights,
+    float* first_moment,
+    float* second_moment,
+    const float* gradients,
+    int* invalid_count,
+    int count,
+    float learning_rate,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float weight_decay,
+    float bias_correction1,
+    float bias_correction2,
+    bool apply_weight_decay) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+
+    const float grad_in = gradients[idx];
+    if (!isfinite(grad_in)) {
+        atomicAdd(invalid_count, 1);
+        return;
+    }
+
+    const float weight = weights[idx];
+    const float grad = grad_in + (apply_weight_decay ? weight_decay * weight : 0.0f);
+    const float m = beta1 * first_moment[idx] + (1.0f - beta1) * grad;
+    const float v = beta2 * second_moment[idx] + (1.0f - beta2) * grad * grad;
+    const float m_hat = m / bias_correction1;
+    const float v_hat = v / bias_correction2;
+    const float updated_weight = weight - learning_rate * m_hat / (sqrtf(v_hat) + epsilon);
+
+    if (!isfinite(updated_weight)) {
+        atomicAdd(invalid_count, 1);
+        return;
+    }
+
+    weights[idx] = updated_weight;
+    first_moment[idx] = m;
+    second_moment[idx] = v;
 }
 
 __global__ void causal_attention_forward_kernel(
@@ -416,36 +507,130 @@ __global__ void causal_attention_backward_kernel(
     }
 }
 
-__global__ void layer_norm_kernel(
+__global__ void layer_norm_forward_kernel(
     const float* input,
     float* output,
+    float* xhat,
+    float* inv_std,
     int rows,
     int cols,
     const float* gamma,
     const float* beta,
     float eps) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.x;
     if (row >= rows) return;
 
+    extern __shared__ float scratch[];
+    const int tid = threadIdx.x;
     const float* row_data = input + row * cols;
+    float* row_out = output + row * cols;
+
     float mean = 0.0f;
-    for (int col = 0; col < cols; ++col) {
+    for (int col = tid; col < cols; col += blockDim.x) {
         mean += row_data[col];
     }
-    mean /= static_cast<float>(cols);
+    scratch[tid] = mean;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            scratch[tid] += scratch[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    __shared__ float row_mean;
+    __shared__ float row_inv_std;
+    if (tid == 0) {
+        row_mean = scratch[0] / static_cast<float>(cols);
+    }
+    __syncthreads();
 
     float variance = 0.0f;
-    for (int col = 0; col < cols; ++col) {
-        const float diff = row_data[col] - mean;
+    for (int col = tid; col < cols; col += blockDim.x) {
+        const float diff = row_data[col] - row_mean;
         variance += diff * diff;
     }
-    variance /= static_cast<float>(cols);
+    scratch[tid] = variance;
+    __syncthreads();
 
-    const float inv_std = rsqrtf(variance + eps);
-    float* row_out = output + row * cols;
-    for (int col = 0; col < cols; ++col) {
-        const float normalized = (row_data[col] - mean) * inv_std;
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            scratch[tid] += scratch[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        row_inv_std = rsqrtf(scratch[0] / static_cast<float>(cols) + eps);
+        if (inv_std != nullptr) {
+            inv_std[row] = row_inv_std;
+        }
+    }
+    __syncthreads();
+
+    for (int col = tid; col < cols; col += blockDim.x) {
+        const float normalized = (row_data[col] - row_mean) * row_inv_std;
+        if (xhat != nullptr) {
+            xhat[row * cols + col] = normalized;
+        }
         row_out[col] = normalized * gamma[col] + beta[col];
+    }
+}
+
+__global__ void layer_norm_backward_kernel(
+    const float* grad_output,
+    const float* xhat,
+    const float* inv_std,
+    const float* gamma,
+    float* grad_input,
+    float* grad_gamma,
+    float* grad_beta,
+    int rows,
+    int cols) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+
+    extern __shared__ float scratch[];
+    float* scratch_dxhat = scratch;
+    float* scratch_dxhat_xhat = scratch + blockDim.x;
+    const int tid = threadIdx.x;
+    const int base = row * cols;
+
+    float sum_dxhat = 0.0f;
+    float sum_dxhat_xhat = 0.0f;
+    for (int col = tid; col < cols; col += blockDim.x) {
+        const float go = grad_output[base + col];
+        const float normalized = xhat[base + col];
+        atomicAdd(&grad_beta[col], go);
+        atomicAdd(&grad_gamma[col], go * normalized);
+
+        const float dxhat = go * gamma[col];
+        sum_dxhat += dxhat;
+        sum_dxhat_xhat += dxhat * normalized;
+    }
+
+    scratch_dxhat[tid] = sum_dxhat;
+    scratch_dxhat_xhat[tid] = sum_dxhat_xhat;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            scratch_dxhat[tid] += scratch_dxhat[tid + stride];
+            scratch_dxhat_xhat[tid] += scratch_dxhat_xhat[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    const float row_sum_dxhat = scratch_dxhat[0];
+    const float row_sum_dxhat_xhat = scratch_dxhat_xhat[0];
+    const float inv = inv_std[row] / static_cast<float>(cols);
+    for (int col = tid; col < cols; col += blockDim.x) {
+        const float dxhat = grad_output[base + col] * gamma[col];
+        grad_input[base + col] = inv * (
+            static_cast<float>(cols) * dxhat -
+            row_sum_dxhat -
+            xhat[base + col] * row_sum_dxhat_xhat);
     }
 }
 
@@ -546,6 +731,27 @@ void device_free(void* ptr) {
     }
 }
 
+Stream create_stream(int device_id) {
+    set_device(device_id);
+    cudaStream_t stream = nullptr;
+    CPT_LINALG_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    return Stream{stream, device_id};
+}
+
+void destroy_stream(Stream& stream) {
+    if (stream.handle != nullptr) {
+        set_device(stream.device_id);
+        CPT_LINALG_CUDA_CHECK(cudaStreamDestroy(static_cast<cudaStream_t>(stream.handle)));
+        stream.handle = nullptr;
+    }
+}
+
+void synchronize_stream(const Stream& stream) {
+    if (stream.handle != nullptr) {
+        CPT_LINALG_CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream.handle)));
+    }
+}
+
 void copy_host_to_device(void* dst, const void* src, size_t bytes) {
     CPT_LINALG_CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
 }
@@ -574,6 +780,72 @@ void matmul_transpose_rhs_device(const float* lhs, const float* rhs, float* out,
     // Row-major C = lhs(rows x reduction) * rhs^T(reduction x cols).
     // Compute C^T = rhs * lhs^T using column-major views.
     run_cublas_gemm(CUBLAS_OP_T, CUBLAS_OP_N, rhs, reduction, lhs, reduction, out, rows, cols, reduction);
+}
+
+void matmul_device_on_stream(
+    const Stream& stream,
+    const float* lhs,
+    const float* rhs,
+    float* out,
+    int rows,
+    int cols,
+    int reduction) {
+    run_cublas_gemm(
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        rhs,
+        cols,
+        lhs,
+        reduction,
+        out,
+        rows,
+        cols,
+        reduction,
+        static_cast<cudaStream_t>(stream.handle));
+}
+
+void matmul_transpose_lhs_device_on_stream(
+    const Stream& stream,
+    const float* lhs,
+    const float* rhs,
+    float* out,
+    int rows,
+    int cols,
+    int reduction) {
+    run_cublas_gemm(
+        CUBLAS_OP_N,
+        CUBLAS_OP_T,
+        rhs,
+        cols,
+        lhs,
+        rows,
+        out,
+        rows,
+        cols,
+        reduction,
+        static_cast<cudaStream_t>(stream.handle));
+}
+
+void matmul_transpose_rhs_device_on_stream(
+    const Stream& stream,
+    const float* lhs,
+    const float* rhs,
+    float* out,
+    int rows,
+    int cols,
+    int reduction) {
+    run_cublas_gemm(
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        rhs,
+        reduction,
+        lhs,
+        reduction,
+        out,
+        rows,
+        cols,
+        reduction,
+        static_cast<cudaStream_t>(stream.handle));
 }
 
 const char* gemm_backend_name() {
@@ -616,6 +888,12 @@ void scale_device(float* data, int count, float scalar) {
     CPT_LINALG_CUDA_CHECK(cudaGetLastError());
 }
 
+void add_device(const float* lhs, const float* rhs, float* out, int count) {
+    constexpr int threads = 256;
+    add_kernel<<<grid_1d(count, threads), threads>>>(lhs, rhs, out, count);
+    CPT_LINALG_CUDA_CHECK(cudaGetLastError());
+}
+
 void add_inplace_device(float* lhs, const float* rhs, int count) {
     constexpr int threads = 256;
     add_inplace_kernel<<<grid_1d(count, threads), threads>>>(lhs, rhs, count);
@@ -635,6 +913,107 @@ void reduce_columns_device(const float* data, float* sums, int rows, int cols) {
     }
     constexpr int threads = 256;
     reduce_columns_kernel<<<cols, threads, threads * sizeof(float)>>>(data, sums, rows, cols);
+    CPT_LINALG_CUDA_CHECK(cudaGetLastError());
+}
+
+void embedding_forward_device(
+    const int* token_ids,
+    const float* token_embeddings,
+    const float* pos_embeddings,
+    float* output,
+    int batch_size,
+    int seq_len,
+    int d_model) {
+    if (batch_size <= 0 || seq_len <= 0 || d_model <= 0) {
+        std::fprintf(
+            stderr,
+            "Invalid embedding forward shape batch=%d seq=%d d_model=%d\n",
+            batch_size,
+            seq_len,
+            d_model);
+        std::abort();
+    }
+    constexpr int threads = 256;
+    const int batch_tokens = batch_size * seq_len;
+    embedding_forward_kernel<<<grid_1d(batch_tokens * d_model, threads), threads>>>(
+        token_ids, token_embeddings, pos_embeddings, output, batch_tokens, seq_len, d_model);
+    CPT_LINALG_CUDA_CHECK(cudaGetLastError());
+}
+
+void embedding_backward_device(
+    const int* token_ids,
+    const float* grad_output,
+    float* grad_token_embeddings,
+    float* grad_pos_embeddings,
+    int batch_size,
+    int vocab_size,
+    int seq_len,
+    int d_model) {
+    if (batch_size <= 0 || vocab_size <= 0 || seq_len <= 0 || d_model <= 0) {
+        std::fprintf(
+            stderr,
+            "Invalid embedding backward shape batch=%d vocab=%d seq=%d d_model=%d\n",
+            batch_size,
+            vocab_size,
+            seq_len,
+            d_model);
+        std::abort();
+    }
+    const int batch_tokens = batch_size * seq_len;
+    zero_device(grad_token_embeddings, static_cast<size_t>(vocab_size) * d_model * sizeof(float));
+    zero_device(grad_pos_embeddings, static_cast<size_t>(seq_len) * d_model * sizeof(float));
+    constexpr int threads = 256;
+    embedding_backward_kernel<<<grid_1d(batch_tokens * d_model, threads), threads>>>(
+        token_ids, grad_output, grad_token_embeddings, grad_pos_embeddings, batch_tokens, seq_len, d_model);
+    CPT_LINALG_CUDA_CHECK(cudaGetLastError());
+}
+
+void adamw_update_device(
+    float* weights,
+    float* first_moment,
+    float* second_moment,
+    const float* gradients,
+    int* invalid_count,
+    int count,
+    float learning_rate,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float weight_decay,
+    std::int64_t step,
+    bool apply_weight_decay) {
+    if (count <= 0 || learning_rate <= 0.0f || beta1 <= 0.0f || beta1 >= 1.0f ||
+        beta2 <= 0.0f || beta2 >= 1.0f || epsilon <= 0.0f || step <= 0) {
+        std::fprintf(
+            stderr,
+            "Invalid AdamW update count=%d lr=%g beta1=%g beta2=%g eps=%g step=%lld\n",
+            count,
+            learning_rate,
+            beta1,
+            beta2,
+            epsilon,
+            static_cast<long long>(step));
+        std::abort();
+    }
+    zero_device(invalid_count, sizeof(int));
+    const float bias_correction1 = 1.0f - powf(beta1, static_cast<float>(step));
+    const float bias_correction2 = 1.0f - powf(beta2, static_cast<float>(step));
+    constexpr int threads = 256;
+    adamw_update_kernel<<<grid_1d(count, threads), threads>>>(
+        weights,
+        first_moment,
+        second_moment,
+        gradients,
+        invalid_count,
+        count,
+        learning_rate,
+        beta1,
+        beta2,
+        epsilon,
+        weight_decay,
+        bias_correction1,
+        bias_correction2,
+        apply_weight_decay);
     CPT_LINALG_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -712,8 +1091,48 @@ void layer_norm_device(
     const float* gamma,
     const float* beta,
     float eps) {
+    layer_norm_forward_device(input, output, nullptr, nullptr, rows, cols, gamma, beta, eps);
+}
+
+void layer_norm_forward_device(
+    const float* input,
+    float* output,
+    float* xhat,
+    float* inv_std,
+    int rows,
+    int cols,
+    const float* gamma,
+    const float* beta,
+    float eps) {
+    if (rows <= 0 || cols <= 0) {
+        std::fprintf(stderr, "Invalid LayerNorm forward shape rows=%d cols=%d\n", rows, cols);
+        std::abort();
+    }
     constexpr int threads = 256;
-    layer_norm_kernel<<<grid_1d(rows, threads), threads>>>(input, output, rows, cols, gamma, beta, eps);
+    layer_norm_forward_kernel<<<rows, threads, threads * sizeof(float)>>>(
+        input, output, xhat, inv_std, rows, cols, gamma, beta, eps);
+    CPT_LINALG_CUDA_CHECK(cudaGetLastError());
+}
+
+void layer_norm_backward_device(
+    const float* grad_output,
+    const float* xhat,
+    const float* inv_std,
+    const float* gamma,
+    float* grad_input,
+    float* grad_gamma,
+    float* grad_beta,
+    int rows,
+    int cols) {
+    if (rows <= 0 || cols <= 0) {
+        std::fprintf(stderr, "Invalid LayerNorm backward shape rows=%d cols=%d\n", rows, cols);
+        std::abort();
+    }
+    zero_device(grad_gamma, static_cast<size_t>(cols) * sizeof(float));
+    zero_device(grad_beta, static_cast<size_t>(cols) * sizeof(float));
+    constexpr int threads = 256;
+    layer_norm_backward_kernel<<<rows, threads, 2 * threads * sizeof(float)>>>(
+        grad_output, xhat, inv_std, gamma, grad_input, grad_gamma, grad_beta, rows, cols);
     CPT_LINALG_CUDA_CHECK(cudaGetLastError());
 }
 

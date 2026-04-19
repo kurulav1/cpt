@@ -69,8 +69,8 @@ void Tensor::copy_to_host(float* dst, size_t count) const {
     cpt::linalg::copy_device_to_host(dst, data, count * sizeof(float));
 }
 
-Transformer::Transformer(const TransformerConfig& config)
-    : config_(config), runtime_(create_model_runtime(config_)) {
+Transformer::Transformer(const TransformerConfig& config, cpt::linalg::LinalgRuntime* linalg_runtime)
+    : config_(config), runtime_(create_model_runtime(config_, linalg_runtime)) {
 }
 
 Transformer::~Transformer() = default;
@@ -89,6 +89,10 @@ void Transformer::save_checkpoint(const std::string& path) const {
 
 float Transformer::eval_loss(const std::vector<int>& input_ids, const std::vector<int>& target_ids) {
     return runtime_->eval_loss(input_ids, target_ids);
+}
+
+void Transformer::next_token_logits(const std::vector<int>& input_ids, int position, std::vector<float>& logits) {
+    runtime_->next_token_logits(input_ids, position, logits);
 }
 
 float Transformer::train_step(const std::vector<int>& input_ids, const std::vector<int>& target_ids) {

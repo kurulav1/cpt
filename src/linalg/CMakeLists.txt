@@ -1,4 +1,6 @@
 add_library(cpt_linalg STATIC
+    linalg_collective.cpp
+    linalg_runtime.cpp
     linalg_cuda.cu
 )
 
